@@ -1,0 +1,25 @@
+﻿ninja: Entering directory `build'
+[0/2] C:\Espressif\tools\cmake\4.0.3\bin\cmake.exe -P C:\Users\j0981\Documents\xiaozhi-esp32\build\CMakeFiles\VerifyGlobs.cmake
+[1/1436] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\esp-idf\main && python C:/Users/j0981/Documents/xiaozhi-esp32/scripts/build_default_assets.py --sdkconfig C:/Users/j0981/Documents/xiaozhi-esp32/sdkconfig --output C:/Users/j0981/Documents/xiaozhi-esp32/build/generated_assets.bin --builtin_text_font font_noto_sans_basic_16_4 --emoji_collection noto-color-emoji_32 --esp_sr_model_path C:/Users/j0981/Documents/xiaozhi-esp32/managed_components/espressif__esp-sr/model --noto_fonts_path C:/Users/j0981/Documents/xiaozhi-esp32/managed_components/78__xiaozhi-fonts --max_size 0x800000"
+FAILED: generated_assets.bin C:/Users/j0981/Documents/xiaozhi-esp32/build/generated_assets.bin 
+C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\esp-idf\main && python C:/Users/j0981/Documents/xiaozhi-esp32/scripts/build_default_assets.py --sdkconfig C:/Users/j0981/Documents/xiaozhi-esp32/sdkconfig --output C:/Users/j0981/Documents/xiaozhi-esp32/build/generated_assets.bin --builtin_text_font font_noto_sans_basic_16_4 --emoji_collection noto-color-emoji_32 --esp_sr_model_path C:/Users/j0981/Documents/xiaozhi-esp32/managed_components/espressif__esp-sr/model --noto_fonts_path C:/Users/j0981/Documents/xiaozhi-esp32/managed_components/78__xiaozhi-fonts --max_size 0x800000"
+Building default assets...
+  sdkconfig: C:/Users/j0981/Documents/xiaozhi-esp32/sdkconfig
+  builtin_text_font: font_noto_sans_basic_16_4
+  emoji_collection: noto-color-emoji_32
+  output: C:/Users/j0981/Documents/xiaozhi-esp32/build/generated_assets.bin
+  idf target: esp32s3
+  Note: Found wakenet models ['wn9_nihaoxiaozhi_tts'] but wake word type is not ESP/AFE, skipping
+
+Error: USE_CUSTOM_WAKE_WORD is enabled but no multinet models are selected in sdkconfig
+
+Please select appropriate CONFIG_SR_MN_* options in menuconfig, or disable USE_CUSTOM_WAKE_WORD
+
+[2/1436] C:\WINDOWS\system32\cmd.exe /C "cd . && C:\Espressif\tools\cmake\4.0.3\bin\cmake.exe -E rm -f esp-idf\mbedtls\mbedtls\library\libmbedx509.a && C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin\xtensa-esp32s3-elf-ar.exe qc esp-idf\mbedtls\mbedtls\library\libmbedx509.a  esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/error.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/mbedtls_config.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/pkcs7.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509_create.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509_crl.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509_crt.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509_csr.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509_oid.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509write.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509write_crt.c.obj esp-idf/mbedtls/mbedtls/library/CMakeFiles/mbedx509.dir/x509write_csr.c.obj && C:\Espressif\tools\xtensa-esp-elf\esp-15.2.0_20251204\xtensa-esp-elf\bin\xtensa-esp32s3-elf-ranlib.exe esp-idf\mbedtls\mbedtls\library\libmbedx509.a && cd ."
+[3/1436] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\bootloader && C:\Espressif\tools\cmake\4.0.3\bin\cmake.exe --build ."
+[1/1] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\bootloader && C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 C:/Users/j0981/Documents/xiaozhi-esp32/build/bootloader/bootloader.bin"
+
+Bootloader binary size 0x40a0 bytes. 0x3f60 bytes (50%) free.
+
+
+ninja: build stopped: subcommand failed.
