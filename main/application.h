@@ -11,7 +11,9 @@
 #include <deque>
 #include <memory>
 #include <functional>
+#include <atomic>
 #include <cstdint>
+
 #include <vector>
 
 #include "protocol.h"
@@ -157,6 +159,8 @@ private:
     bool assets_version_checked_ = false;
     bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    // MQTT 已關閉，等待 YouTube 音樂播放完成
+    std::atomic<bool> youtube_waiting_for_drain_{false};
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

@@ -391,108 +391,252 @@ void AudioService::UrlDecodeTask(std::string url) {
     void* url_resampler = nullptr;
     int url_resampler_src_rate = 0;
     const int hw_rate = codec_->output_sample_rate();
+    bool decode_failed = false;
 
        // ---- 4. 主循环：拉流 → 解码 → 处理 → 播放 ----
     while (!url_playback_abort_.load()) {
         int read_len = esp_http_client_read(client,reinterpret_cast<char*>(read_buf.data()),read_buf.size());
-        if (read_len <= 0) {
-            if (read_len == 0) {
-                ESP_LOGI(TAG, "HTTP stream ended");
+        // HTTP 暫時沒有資料：不是串流結束，繼續等待
+        if (read_len == -ESP_ERR_HTTP_EAGAIN) {
+            ESP_LOGD(TAG, "HTTP read timeout, waiting for more data");
+            continue;
+        }
+
+        // HTTP 正常結束
+        if (read_len == 0) {
+            if (esp_http_client_is_complete_data_received(client)) {
+                ESP_LOGI(TAG, "HTTP stream ended normally");
             } else {
-                ESP_LOGW(TAG, "HTTP read error: %d", read_len);
+                ESP_LOGW(TAG, "HTTP stream ended before response completed");
+                decode_failed = true;
             }
             break;
         }
 
+// 其他負數才是真正的讀取錯誤
+
+if (read_len < 0) {
+    ESP_LOGE(TAG, "HTTP read failed: %d", read_len);
+    decode_failed = true;
+    break;
+}
+
         esp_audio_simple_dec_raw_t raw = {};
         raw.buffer = read_buf.data();
-        raw.len    = (uint32_t)read_len;
+        raw.len = static_cast<uint32_t>(read_len);
+        raw.eos = esp_http_client_is_complete_data_received(client);
         raw.consumed = 0;
 
-        while (raw.len > 0 && !url_playback_abort_.load()) {
-            esp_audio_simple_dec_out_t out = {};
-            out.buffer       = reinterpret_cast<uint8_t*>(pcm_raw.data());
-            out.len          = (uint32_t)(pcm_raw.size() * sizeof(int16_t));
-            out.decoded_size = 0;
-
-            esp_audio_err_t ret = esp_audio_simple_dec_process(simple_dec, &raw, &out);
-
-            // 移动已消费的数据
-            if (raw.consumed > 0) {
-                raw.buffer += raw.consumed;
-                raw.len    -= raw.consumed;
-                raw.consumed = 0;
-            }
-
-            if (ret == ESP_AUDIO_ERR_OK) {
-                if (out.decoded_size > 0) {
-                    // 获取采样率与声道数
-                    esp_audio_simple_dec_info_t info = {};
-                    esp_audio_simple_dec_get_info(simple_dec, &info);
-
-                    size_t samples = out.decoded_size / sizeof(int16_t);
-                    int src_rate = info.sample_rate > 0 ? (int)info.sample_rate : hw_rate;
-                    int src_ch   = info.channel     > 0 ? (int)info.channel     : 1;
-
-                    // 立体声 → 单声道
-                    std::vector<int16_t> mono;
-                    if (src_ch == 2 && samples >= 2) {
-                        mono.resize(samples / 2);
-                        for (size_t i = 0; i < mono.size(); ++i) {
-                            mono[i] = (int16_t)((pcm_raw[i * 2] + pcm_raw[i * 2 + 1]) / 2);
-                        }
-                    } else {
-                        mono.assign(pcm_raw.begin(), pcm_raw.begin() + samples);
-                    }
-
-                    // 重采样到硬件输出采样率
-                    std::vector<int16_t> final_pcm;
-                    if (src_rate != hw_rate) {
-                        if (url_resampler == nullptr || url_resampler_src_rate != src_rate) {
-                            if (url_resampler != nullptr) {
-                                esp_ae_rate_cvt_close(url_resampler);
-                                url_resampler = nullptr;
-                            }
-                            esp_ae_rate_cvt_cfg_t cfg =
-                                RATE_CVT_CFG(src_rate, hw_rate, ESP_AUDIO_MONO);
-                            esp_ae_rate_cvt_open(&cfg, &url_resampler);
-                            url_resampler_src_rate = src_rate;
-                            ESP_LOGI(TAG, "URL resampler created: %d -> %d Hz", src_rate, hw_rate);
-                        }
-                        if (url_resampler != nullptr) {
-                            uint32_t max_out = 0;
-                            esp_ae_rate_cvt_get_max_out_sample_num(
-                                url_resampler, (uint32_t)mono.size(), &max_out);
-                            final_pcm.resize(max_out);
-                            uint32_t actual = max_out;
-                            esp_ae_rate_cvt_process(url_resampler,
-                                                    (esp_ae_sample_t)mono.data(),
-                                                    (uint32_t)mono.size(),
-                                                    (esp_ae_sample_t)final_pcm.data(),
-                                                    &actual);
-                            final_pcm.resize(actual);
-                        } else {
-                            final_pcm = std::move(mono);
-                        }
-                    } else {
-                        final_pcm = std::move(mono);
-                    }
-
-                    if (!final_pcm.empty()) {
-                        PlayPcm(std::move(final_pcm), hw_rate, true);
-                    }
-                }
-            } else if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-                // 输入数据不够一个完整帧，保留未消费数据到下一轮 HTTP 读取
-                break;
-            } else {
-                ESP_LOGW(TAG, "Simple decoder error: 0x%x, skipping 1 byte", ret);
-                // 跳过 1 字节重新同步
-                raw.buffer += 1;
-                raw.len    -= 1;
-            }
+        if (raw.eos) {
+            ESP_LOGI(TAG, "HTTP response complete, sending MP3 EOS");
         }
+
+        
+        while (raw.len > 0 && !url_playback_abort_.load()) {
+
+            esp_audio_simple_dec_out_t out = {};
+            out.buffer = reinterpret_cast<uint8_t*>(pcm_raw.data());
+            out.len = static_cast<uint32_t>(
+            pcm_raw.size() * sizeof(int16_t)
+            );
+            out.decoded_size = 0;
+            out.needed_size = 0;
+
+            // 每次解碼前清除 consumed
+            raw.consumed = 0;
+
+            esp_audio_err_t ret =
+            esp_audio_simple_dec_process(simple_dec, &raw, &out);
+
+            // =====================================================
+            // 1. PCM 輸出緩衝區不足：擴大後重試相同輸入資料
+            // =====================================================
+        if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+
+            const uint32_t needed = out.needed_size;
+            const uint32_t current = out.len;
+
+            if (needed <= current || needed > 64 * 1024) {
+                ESP_LOGE(
+                TAG,
+                "Invalid MP3 output buffer size: needed=%lu current=%lu",
+                (unsigned long)needed,
+                (unsigned long)current
+                );
+
+                decode_failed = true;
+                break;
+            }
+
+            ESP_LOGW(
+                TAG,
+                "Growing MP3 PCM buffer: %lu -> %lu bytes",
+                (unsigned long)current,
+                (unsigned long)needed
+            );
+
+            pcm_raw.resize(
+                (needed + sizeof(int16_t) - 1) / sizeof(int16_t)
+            );
+
+            // 注意：不能移動 raw.buffer，也不能扣除 raw.len
+            // 必須使用相同輸入資料重新解碼
+            continue;
     }
+
+    // =====================================================
+    // 2. 其他解碼錯誤
+    // =====================================================
+   if (ret != ESP_AUDIO_ERR_OK) {
+
+        ESP_LOGE(
+            TAG,
+            "MP3 decoder failed: ret=0x%x, raw_len=%lu",
+            ret,
+            (unsigned long)raw.len
+        );
+        decode_failed = true;
+        break;
+    }
+
+    // =====================================================
+    // 3. 有成功解碼 PCM
+    // =====================================================
+    if (out.decoded_size > 0) {
+
+        esp_audio_simple_dec_info_t info = {};
+        esp_audio_simple_dec_get_info(simple_dec, &info);
+
+        size_t samples =
+            out.decoded_size / sizeof(int16_t);
+
+        int src_rate =
+            info.sample_rate > 0 ? (int)info.sample_rate : hw_rate;
+
+        int src_ch =
+            info.channel > 0 ? (int)info.channel : 1;
+
+        std::vector<int16_t> mono;
+
+        if (src_ch == 2 && samples >= 2) {
+
+            mono.resize(samples / 2);
+
+            for (size_t i = 0; i < mono.size(); ++i) {
+                mono[i] = static_cast<int16_t>(
+                    (pcm_raw[i * 2] + pcm_raw[i * 2 + 1]) / 2
+                );
+            }
+
+        } else {
+
+            mono.assign(
+                pcm_raw.begin(),
+                pcm_raw.begin() + samples
+            );
+        }
+
+        std::vector<int16_t> final_pcm;
+
+        if (src_rate != hw_rate) {
+
+            if (url_resampler == nullptr ||
+                url_resampler_src_rate != src_rate) {
+
+                if (url_resampler != nullptr) {
+                    esp_ae_rate_cvt_close(url_resampler);
+                    url_resampler = nullptr;
+                }
+
+                esp_ae_rate_cvt_cfg_t cfg =
+                    RATE_CVT_CFG(
+                        src_rate,
+                        hw_rate,
+                        ESP_AUDIO_MONO
+                    );
+
+                esp_ae_rate_cvt_open(&cfg, &url_resampler);
+
+                url_resampler_src_rate = src_rate;
+
+                ESP_LOGI(
+                    TAG,
+                    "URL resampler created: %d -> %d Hz",
+                    src_rate,
+                    hw_rate
+                );
+            }
+
+            if (url_resampler != nullptr) {
+
+                uint32_t max_out = 0;
+
+                esp_ae_rate_cvt_get_max_out_sample_num(
+                    url_resampler,
+                    static_cast<uint32_t>(mono.size()),
+                    &max_out
+                );
+
+                final_pcm.resize(max_out);
+
+                uint32_t actual = max_out;
+
+                esp_ae_rate_cvt_process(
+                    url_resampler,
+                    (esp_ae_sample_t)mono.data(),
+                    static_cast<uint32_t>(mono.size()),
+                    (esp_ae_sample_t)final_pcm.data(),
+                    &actual
+                );
+
+                final_pcm.resize(actual);
+
+            } else {
+
+                final_pcm = std::move(mono);
+            }
+
+        } else {
+
+            final_pcm = std::move(mono);
+        }
+
+        if (!final_pcm.empty()) {
+            PlayPcm(std::move(final_pcm), hw_rate, true);
+        }
+}
+
+    // =====================================================
+    // 4. 成功處理後才消耗輸入資料
+    // =====================================================
+    if (raw.consumed > 0) {
+
+        raw.buffer += raw.consumed;
+        raw.len -= raw.consumed;
+
+    } else if (out.decoded_size == 0) {
+
+        // 沒有消耗輸入，也沒有輸出 PCM，避免無限迴圈
+        ESP_LOGE(TAG, "MP3 decoder made no progress");
+
+        decode_failed = true;
+        break;
+    }
+
+}
+        // 解碼失敗時停止整個 HTTP 串流
+    if (decode_failed) {
+        ESP_LOGE(TAG, "Stopping URL stream due to MP3 decode failure");
+        break;
+    }
+
+    // 最後一批資料已經解碼完成
+    if (raw.eos && raw.len == 0) {
+        ESP_LOGI(TAG, "MP3 stream decoding completed");
+        break;
+    }
+    
+}   // ← 關閉 HTTP 讀取 while 迴圈
     // ---- 5. 清理 ----
     if (url_resampler != nullptr) {
         esp_ae_rate_cvt_close(url_resampler);

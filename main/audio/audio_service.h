@@ -131,6 +131,11 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+
+    // 查詢 YouTube URL 音樂是否仍在播放
+    bool IsUrlMusicActive() const {
+        return url_music_active_.load();
+    }
     bool IsWakeWordRunning() const {
         return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
     }

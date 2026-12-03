@@ -235,6 +235,15 @@ void Application::Run() {
         if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
             if (audio_service_.IsPlaybackIdle()) {
                 notify_player_.OnPlaybackDrained();
+                // MQTT 已關閉，而且 YouTube 播放佇列已完全清空
+                if (youtube_waiting_for_drain_.load() &&
+                    (!protocol_ || !protocol_->IsAudioChannelOpened())) {
+
+                    youtube_waiting_for_drain_.store(false);
+
+                    ESP_LOGI(TAG, "YouTube playback drained, restore WiFi LOW_POWER");
+                    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+                }
             }
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
@@ -384,7 +393,7 @@ void Application::HandleActivationDoneEvent() {
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
-    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
 
     if (!has_error) {
         Schedule([this]() {
@@ -607,7 +616,21 @@ void Application::InitializeProtocol() {
     });
 
     protocol_->OnAudioChannelClosed([this, &board]() {
-        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+
+        // 先設定旗標，避免歌曲剛好播完時漏掉完成事件
+        youtube_waiting_for_drain_.store(true);
+
+        if (audio_service_.IsUrlMusicActive()) {
+            // YouTube 還在播放，維持 Wi-Fi 全速模式
+            ESP_LOGI(TAG, "YouTube still playing, keep WiFi PERFORMANCE");
+            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+        } else {
+            // YouTube 已經播完，不必繼續維持全速
+            youtube_waiting_for_drain_.store(false);
+            ESP_LOGI(TAG, "YouTube already drained, restore WiFi LOW_POWER");
+            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        }
+
         Schedule([this]() {
             auto display = Board::GetInstance().GetDisplay();
             display->SetChatMessage("system", "");
