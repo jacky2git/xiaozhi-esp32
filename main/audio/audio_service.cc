@@ -8,6 +8,11 @@
 // ★ 方案 B 新增头文件
 #include "esp_http_client.h"
 #include "esp_audio_simple_dec.h"   // Simple Decoder 的统一接口
+#include "esp_audio_simple_dec_reg.h"
+#include "esp_mp3_dec.h"
+#include "esp_audio_dec_default.h"
+#include "esp_es_parse_types.h"
+#include <cstdint>
 #include "esp_ae_rate_cvt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,6 +39,169 @@
 #endif
 
 #define TAG "AudioService"
+
+// ============================================================
+// MP3 Simple Decoder Parser
+// ============================================================
+
+static esp_es_parse_err_t simple_mp3_parse(
+    esp_es_parse_raw_t* in,
+    esp_es_parse_frame_info_t* frame_info) {
+
+    if (in == nullptr || frame_info == nullptr || in->buffer == nullptr) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    const uint8_t* h = in->buffer;
+
+    if (in->len < 3) {
+        return ESP_ES_PARSE_ERR_DATA_NOT_ENOUGH;
+    }
+
+    // --------------------------------------------------------
+    // ID3v2 header
+    // --------------------------------------------------------
+    if (h[0] == 'I' && h[1] == 'D' && h[2] == '3') {
+
+        if (in->len < 10) {
+            return ESP_ES_PARSE_ERR_DATA_NOT_ENOUGH;
+        }
+
+        // ID3 synchsafe integer
+        for (int i = 6; i <= 9; ++i) {
+            if (h[i] & 0x80) {
+                return ESP_ES_PARSE_ERR_WRONG_HEADER;
+            }
+        }
+
+        uint32_t tag_size =
+            ((uint32_t)h[6] << 21) |
+            ((uint32_t)h[7] << 14) |
+            ((uint32_t)h[8] << 7) |
+            (uint32_t)h[9];
+
+        uint32_t total_size = 10 + tag_size;
+
+       // ID3v2 footer flag
+        if (h[5] & 0x10) {
+         total_size += 10;
+        }
+
+        // Wait until the complete ID3 tag has arrived.
+        // Never skip bytes that are not available yet.
+        if (in->len < total_size) {
+        return ESP_ES_PARSE_ERR_DATA_NOT_ENOUGH;
+}
+
+frame_info->skipped_size = total_size;
+
+return ESP_ES_PARSE_ERR_OK;
+    }
+
+    if (in->len < 4) {
+        return ESP_ES_PARSE_ERR_DATA_NOT_ENOUGH;
+    }
+
+    // --------------------------------------------------------
+    // MP3 frame header
+    // --------------------------------------------------------
+    if (h[0] != 0xFF || (h[1] & 0xE0) != 0xE0) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    uint8_t version_bits = (h[1] >> 3) & 0x03;
+    uint8_t layer_bits = (h[1] >> 1) & 0x03;
+    uint8_t bitrate_index = (h[2] >> 4) & 0x0F;
+    uint8_t sample_index = (h[2] >> 2) & 0x03;
+    uint8_t padding = (h[2] >> 1) & 0x01;
+
+    // MPEG version 01 is reserved
+    if (version_bits == 0x01) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    // Only support Layer III
+    if (layer_bits != 0x01) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    // Free bitrate and invalid bitrate
+    if (bitrate_index == 0 || bitrate_index == 15) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    if (sample_index == 3) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    int version;
+
+    if (version_bits == 0x03) {
+        version = 0; // MPEG-1
+    } else if (version_bits == 0x02) {
+        version = 1; // MPEG-2
+    } else {
+        version = 2; // MPEG-2.5
+    }
+
+    static const uint16_t bitrate_table[2][16] = {
+        // MPEG-1 Layer III
+        {
+            0, 32, 40, 48, 56, 64, 80, 96,
+            112, 128, 160, 192, 224, 256, 320, 0
+        },
+
+        // MPEG-2 / MPEG-2.5 Layer III
+        {
+            0, 8, 16, 24, 32, 40, 48, 56,
+            64, 80, 96, 112, 128, 144, 160, 0
+        }
+    };
+
+    static const uint32_t sample_rate_table[3][3] = {
+        {44100, 48000, 32000},
+        {22050, 24000, 16000},
+        {11025, 12000, 8000}
+    };
+
+    uint32_t bitrate =
+        bitrate_table[version == 0 ? 0 : 1][bitrate_index] * 1000;
+
+    uint32_t sample_rate =
+        sample_rate_table[version][sample_index];
+
+    if (bitrate == 0 || sample_rate == 0) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    // MPEG-1 Layer III = 1152 samples
+    // MPEG-2 / 2.5 Layer III = 576 samples
+    uint32_t samples_per_frame =
+        (version == 0) ? 1152 : 576;
+
+    uint32_t coefficient =
+        (version == 0) ? 144 : 72;
+
+    uint32_t frame_size =
+        (coefficient * bitrate) / sample_rate + padding;
+
+    if (frame_size < 4) {
+        return ESP_ES_PARSE_ERR_WRONG_HEADER;
+    }
+
+    // Channel mode: 11 = mono, other modes = stereo
+    uint8_t channel_mode = (h[3] >> 6) & 0x03;
+    uint8_t channels = (channel_mode == 0x03) ? 1 : 2;
+
+    frame_info->frame_size = frame_size;
+    frame_info->aud_info.sample_rate = sample_rate;
+    frame_info->aud_info.bitrate = bitrate;
+    frame_info->aud_info.sample_num = samples_per_frame;
+    frame_info->aud_info.bits_per_sample = 16;
+    frame_info->aud_info.channel = channels;
+
+    return ESP_ES_PARSE_ERR_OK;
+}
 
 AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
 
@@ -62,40 +230,118 @@ AudioService::~AudioService() {
 void AudioService::PlayUrl(const std::string& url) {
     ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
 
-    // 1) 请求中止当前 URL 播放任务，最多等待 2 秒
+    std::unique_lock<std::mutex> url_lock(url_task_mutex_);
+
+    if (service_stopped_.load()) {
+        ESP_LOGW(TAG, "Audio service stopped, reject URL playback");
+        return;
+    }
+
+    // 要求舊任務停止
     url_playback_abort_.store(true);
+    audio_queue_cv_.notify_all();
+
+    // 最多等待舊任務 2 秒
     for (int i = 0; i < 40; ++i) {
-        if (url_decode_task_handle_ == nullptr) {
+        if (!url_task_active_.load()) {
             break;
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
-    url_playback_abort_.store(false);
 
-    // 2) 启动新的解码任务
+    if (url_task_active_.load()) {
+        ESP_LOGW(TAG, "Previous URL task still running, request cancelled");
+        return;
+    }
+
+    if (service_stopped_.load()) {
+        ESP_LOGW(TAG, "Audio service stopped during URL transition");
+        return;
+    }
+
+    // 新歌曲使用新的世代編號
+    url_playback_generation_.fetch_add(1);
+
+    url_playback_abort_.store(false);
+    url_task_active_.store(true);
+
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        url_stream_active_.store(true);
+        url_music_active_.store(true);
+        playback_drained_notified_ = false;
+    }
+
     auto* arg = new std::pair<AudioService*, std::string>(this, url);
+
     BaseType_t ret = xTaskCreate(
         [](void* p) {
-            auto* ctx = static_cast<std::pair<AudioService*, std::string>*>(p);
-            ctx->first->UrlDecodeTask(ctx->second);
+            auto* ctx =
+                static_cast<std::pair<AudioService*, std::string>*>(p);
+
+            AudioService* self = ctx->first;
+
+            self->UrlDecodeTask(ctx->second);
+
             delete ctx;
+
+            self->url_task_active_.store(false);
+            self->audio_queue_cv_.notify_all();
+
             vTaskDelete(nullptr);
         },
         "url_mp3_decode",
-        16384,  // 栈大小（字节），HTTP + MP3 解码需要较多栈
+        16384,
         arg,
         5,
-        &url_decode_task_handle_);
+        nullptr);
 
     if (ret != pdPASS) {
         ESP_LOGE(TAG, "Failed to create URL decode task");
         delete arg;
-        url_decode_task_handle_ = nullptr;
+
+        url_task_active_.store(false);
+
+        bool notify_drained = false;
+
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            url_stream_active_.store(false);
+            url_music_active_.store(false);
+
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
+
+        if (notify_drained && callbacks_.on_playback_drained) {
+            callbacks_.on_playback_drained();
+        }
     }
 }
 
+
 void AudioService::UrlDecodeTask(std::string url) {
     ESP_LOGI(TAG, "UrlDecodeTask started: %s", url.c_str());
+
+    // 統一處理 URL 任務結束
+    auto finish_stream = [this]() {
+        bool notify_drained = false;
+
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+
+            url_stream_active_.store(false);
+
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
+
+
+
+        if (notify_drained && callbacks_.on_playback_drained) {
+            callbacks_.on_playback_drained();
+        }
+    };
 
     // ---- 1. 打开 HTTP 流 ----
     esp_http_client_config_t http_cfg = {};
@@ -107,7 +353,7 @@ void AudioService::UrlDecodeTask(std::string url) {
     esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
     if (client == nullptr) {
         ESP_LOGE(TAG, "HTTP client init failed");
-        url_decode_task_handle_ = nullptr;
+        finish_stream();
         return;
     }
 
@@ -115,7 +361,7 @@ void AudioService::UrlDecodeTask(std::string url) {
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
         esp_http_client_cleanup(client);
-        url_decode_task_handle_ = nullptr;
+        finish_stream();
         return;
     }
 
@@ -133,7 +379,7 @@ void AudioService::UrlDecodeTask(std::string url) {
         ESP_LOGE(TAG, "Simple decoder open failed: 0x%x", dec_err);
         esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        url_decode_task_handle_ = nullptr;
+        finish_stream();
         return;
     }
 
@@ -256,7 +502,7 @@ void AudioService::UrlDecodeTask(std::string url) {
     esp_http_client_cleanup(client);
 
     ESP_LOGI(TAG, "UrlDecodeTask stopped");
-    url_decode_task_handle_ = nullptr;
+    finish_stream();
 }
 // =====================================================================
 // 以下为原有代码，保持不变
@@ -265,6 +511,50 @@ void AudioService::UrlDecodeTask(std::string url) {
 void AudioService::Initialize(AudioCodec* codec) {
     codec_ = codec;
     codec_->Start();
+
+
+// Register default audio decoders once (MP3, Opus, etc.)
+static bool default_decoders_registered = false;
+
+if (!default_decoders_registered) {
+    esp_audio_err_t default_ret = esp_audio_dec_register_default();
+
+    if (default_ret == ESP_AUDIO_ERR_OK) {
+        default_decoders_registered = true;
+        ESP_LOGI(TAG, "Default audio decoders registered");
+    } else {
+        ESP_LOGE(TAG,
+                 "Default audio decoder registration failed: 0x%x",
+                 default_ret);
+    }
+}
+
+    // Register custom MP3 Simple Decoder once
+    static bool mp3_decoder_registered = false;
+
+    if (!mp3_decoder_registered) {
+         esp_audio_simple_dec_reg_info_t mp3_reg_info = {
+        .decoder_ops = ESP_MP3_DEC_DEFAULT_OPS(),
+        .parser = simple_mp3_parse,
+        .free = nullptr,
+         };
+
+        esp_audio_err_t mp3_reg_ret =
+        esp_audio_simple_dec_register(
+            ESP_AUDIO_SIMPLE_DEC_TYPE_MP3,
+            &mp3_reg_info
+        );
+
+        if (mp3_reg_ret == ESP_AUDIO_ERR_OK) {
+          mp3_decoder_registered = true;
+          ESP_LOGI(TAG, "MP3 Simple Decoder registered");
+        } else {
+         ESP_LOGE(TAG,
+                 "MP3 Simple Decoder registration failed: 0x%x",
+                 mp3_reg_ret);
+        }
+    }
+
 
     esp_opus_dec_cfg_t opus_dec_cfg =
         OPUS_DEC_CFG(codec->output_sample_rate(), OPUS_FRAME_DURATION_MS);
@@ -305,11 +595,17 @@ void AudioService::Initialize(AudioCodec* codec) {
         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
     });
     audio_engine_->OnVadStateChange([this](bool speaking) {
-        voice_detected_ = speaking;
-        if (callbacks_.on_vad_change) {
-            callbacks_.on_vad_change(speaking);
-        }
-    });
+    if (url_music_active_.load()) {
+        voice_detected_ = false;
+        return;
+    }
+
+    voice_detected_ = speaking;
+
+    if (callbacks_.on_vad_change) {
+        callbacks_.on_vad_change(speaking);
+    }
+});
     audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
         if (callbacks_.on_wake_word_detected) {
@@ -384,26 +680,47 @@ void AudioService::Start() {
 
 void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
-    service_stopped_.store(true);
-    url_playback_abort_.store(true);
-    xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
-                                         AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
     bool notify_drained = false;
+
     {
-        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-        ++playback_generation_;
-        audio_encode_queue_.clear();
-        audio_decode_queue_.clear();
-        audio_playback_queue_.clear();
-        audio_testing_queue_.clear();
-        notify_drained = MarkPlaybackDrainedLocked();
+        // 與 PlayUrl 使用相同的鎖定順序
+        std::lock_guard<std::mutex> url_lock(url_task_mutex_);
+
+        service_stopped_.store(true);
+        url_playback_abort_.store(true);
+
+        // 讓尚未輸出的舊 YouTube PCM 任務失效
+        url_playback_generation_.fetch_add(1);
+
         audio_queue_cv_.notify_all();
+
+        xEventGroupSetBits(event_group_,
+                           AS_EVENT_AUDIO_TESTING_RUNNING |
+                           AS_EVENT_WAKE_WORD_RUNNING |
+                           AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+
+            ++playback_generation_;
+
+            audio_encode_queue_.clear();
+            audio_decode_queue_.clear();
+            audio_playback_queue_.clear();
+            audio_testing_queue_.clear();
+
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
     }
+
+    // 不持有 url_task_mutex_ 或 audio_queue_mutex_ 時才呼叫 callback
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
     }
 }
+
 
 bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples) {
     if (!codec_->input_enabled()) {
@@ -538,13 +855,19 @@ void AudioService::AudioOutputTask() {
         audio_playback_queue_.pop_front();
         output_in_flight_ = true;
         audio_queue_cv_.notify_all();
+
+        const bool stale_url_task =
+            task.is_url_music &&
+            task.url_generation != url_playback_generation_.load();
+
         lock.unlock();
 
-        if (!codec_->output_enabled()) {
-            esp_timer_stop(audio_power_timer_);
-            esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
-            codec_->EnableOutput(true);
-        }
+        if (!stale_url_task) {
+            if (!codec_->output_enabled()) {
+                esp_timer_stop(audio_power_timer_);
+                esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+                codec_->EnableOutput(true);
+            }
 
         if (task.playback_id != 0 && callbacks_.on_playback_progress) {
             callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
@@ -554,6 +877,11 @@ void AudioService::AudioOutputTask() {
 
         last_output_time_ = std::chrono::steady_clock::now();
         debug_statistics_.playback_count++;
+        } else {
+            ESP_LOGI(TAG, "Skip stale YouTube PCM: task=%lu current=%lu",
+             (unsigned long)task.url_generation,
+             (unsigned long)url_playback_generation_.load());
+        }
 
         bool notify_drained = false;
         lock.lock();
@@ -776,6 +1104,13 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
             timestamp_queue_.pop_front();
         }
 
+        // YouTube 播放期間，不將一般語音送入 Opus 傳送佇列。
+        // 時間戳已先取出，避免 Server AEC 時間戳殘留。
+        if (type == kAudioTaskTypeEncodeToSendQueue &&
+           url_music_active_.load()) {
+              return;
+        }
+
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
@@ -835,18 +1170,26 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
             return false;
         }
         audio_queue_cv_.wait(lock, [this, generation]() {
-            return service_stopped_.load() || generation != playback_generation_ ||
-                   !audio_playback_queue_.full();
+            return service_stopped_.load() ||
+            url_playback_abort_.load() ||
+            generation != playback_generation_ ||
+            !audio_playback_queue_.full();
         });
     }
 
-    if (service_stopped_.load() || generation != playback_generation_) {
+    if (service_stopped_.load() ||
+        url_playback_abort_.load() ||
+        generation != playback_generation_) {
         return false;
     }
 
     AudioTask task;
     task.type = kAudioTaskTypePcmPlayback;
     task.pcm = std::move(pcm);
+
+    // 標記這段 PCM 來自 YouTube URL 音樂
+    task.is_url_music = true;
+    task.url_generation = url_playback_generation_.load();
 
     if (!audio_playback_queue_.push_back(std::move(task))) {
         return false;
@@ -1050,14 +1393,25 @@ void AudioService::ResetDecoder() {
 }
 
 bool AudioService::IsPlaybackDrainedLocked() const {
-    return audio_decode_queue_.empty() && audio_playback_queue_.empty() && !decode_in_flight_ &&
-           !output_in_flight_;
+    return audio_decode_queue_.empty() &&
+           audio_playback_queue_.empty() &&
+           !decode_in_flight_ &&
+           !output_in_flight_ &&
+           !url_stream_active_.load();
 }
 
 bool AudioService::MarkPlaybackDrainedLocked() {
-    if (!IsPlaybackDrainedLocked() || playback_drained_notified_) {
+    if (!IsPlaybackDrainedLocked()) {
         return false;
     }
+
+    // URL 解碼已結束，而且最後一段 PCM 已經播放完成。
+    url_music_active_.store(false);
+
+    if (playback_drained_notified_) {
+        return false;
+    }
+
     playback_drained_notified_ = true;
     return true;
 }

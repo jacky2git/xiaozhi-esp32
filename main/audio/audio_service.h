@@ -102,6 +102,10 @@ struct AudioTask {
     uint32_t timestamp = 0;
     uint32_t playback_id = 0;
     uint32_t media_position_ms = 0;
+
+    // YouTube URL 音樂專用識別
+    bool is_url_music = false;
+    uint32_t url_generation = 0;
 };
 
 struct DebugStatistics {
@@ -231,8 +235,17 @@ private:
     bool MarkPlaybackDrainedLocked();
     void UrlDecodeTask(std::string url);
     std::atomic<bool> url_playback_abort_{false};
-    TaskHandle_t url_decode_task_handle_ = nullptr;
 
+    // URL 音樂任務狀態管理
+    std::atomic<uint32_t> url_playback_generation_{0};
+    std::atomic<bool> url_task_active_{false};
+    std::mutex url_task_mutex_;
+
+    // YouTube URL 音訊生命週期
+    std::atomic<bool> url_stream_active_{false};
+    std::atomic<bool> url_music_active_{false};
+
+ 
 
 };
 
