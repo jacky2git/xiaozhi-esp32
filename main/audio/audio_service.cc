@@ -1,6 +1,16 @@
+// audio_service.cc 顶部
+
 #include "audio_service.h"
 #include <esp_log.h>
 #include <cstring>
+#include <atomic>
+
+// ★ 方案 B 新增头文件
+#include "esp_http_client.h"
+#include "esp_audio_simple_dec.h"   // Simple Decoder 的统一接口
+#include "esp_ae_rate_cvt.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #define RATE_CVT_CFG(_src_rate, _dest_rate, _channel)                                        \
     (esp_ae_rate_cvt_cfg_t) {                                                                \
@@ -44,6 +54,213 @@ AudioService::~AudioService() {
         esp_ae_rate_cvt_close(output_resampler_);
     }
 }
+
+// =====================================================================
+// 方案 B：HTTP URL 流播放
+// =====================================================================
+
+void AudioService::PlayUrl(const std::string& url) {
+    ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
+
+    // 1) 请求中止当前 URL 播放任务，最多等待 2 秒
+    url_playback_abort_.store(true);
+    for (int i = 0; i < 40; ++i) {
+        if (url_decode_task_handle_ == nullptr) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    url_playback_abort_.store(false);
+
+    // 2) 启动新的解码任务
+    auto* arg = new std::pair<AudioService*, std::string>(this, url);
+    BaseType_t ret = xTaskCreate(
+        [](void* p) {
+            auto* ctx = static_cast<std::pair<AudioService*, std::string>*>(p);
+            ctx->first->UrlDecodeTask(ctx->second);
+            delete ctx;
+            vTaskDelete(nullptr);
+        },
+        "url_mp3_decode",
+        16384,  // 栈大小（字节），HTTP + MP3 解码需要较多栈
+        arg,
+        5,
+        &url_decode_task_handle_);
+
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create URL decode task");
+        delete arg;
+        url_decode_task_handle_ = nullptr;
+    }
+}
+
+void AudioService::UrlDecodeTask(std::string url) {
+    ESP_LOGI(TAG, "UrlDecodeTask started: %s", url.c_str());
+
+    // ---- 1. 打开 HTTP 流 ----
+    esp_http_client_config_t http_cfg = {};
+    http_cfg.url = url.c_str();
+    http_cfg.buffer_size = 8192;
+    http_cfg.timeout_ms = 10000;
+    http_cfg.disable_auto_redirect = false;
+
+    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+    if (client == nullptr) {
+        ESP_LOGE(TAG, "HTTP client init failed");
+        url_decode_task_handle_ = nullptr;
+        return;
+    }
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        url_decode_task_handle_ = nullptr;
+        return;
+    }
+
+    int content_length = esp_http_client_fetch_headers(client);
+    ESP_LOGI(TAG, "HTTP connected, content_length=%d", content_length);
+
+        // ---- 2. 打开 Simple Decoder（MP3）----
+    esp_audio_simple_dec_cfg_t dec_cfg = {};
+    dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;  // 字段名是 dec_type
+    // dec_cfg.dec_cfg 和 cfg_size 保持默认即可
+
+    void* simple_dec = nullptr;
+    esp_audio_err_t dec_err = esp_audio_simple_dec_open(&dec_cfg, &simple_dec);
+    if (dec_err != ESP_AUDIO_ERR_OK || simple_dec == nullptr) {
+        ESP_LOGE(TAG, "Simple decoder open failed: 0x%x", dec_err);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        url_decode_task_handle_ = nullptr;
+        return;
+    }
+
+    // ---- 3. 缓冲区与状态 ----
+    constexpr size_t kPcmMaxSamples = 1152 * 2;
+    std::vector<int16_t> pcm_raw(kPcmMaxSamples);
+    std::vector<uint8_t> read_buf(4096);
+
+    void* url_resampler = nullptr;
+    int url_resampler_src_rate = 0;
+    const int hw_rate = codec_->output_sample_rate();
+
+       // ---- 4. 主循环：拉流 → 解码 → 处理 → 播放 ----
+    while (!url_playback_abort_.load()) {
+        int read_len = esp_http_client_read(client,reinterpret_cast<char*>(read_buf.data()),read_buf.size());
+        if (read_len <= 0) {
+            if (read_len == 0) {
+                ESP_LOGI(TAG, "HTTP stream ended");
+            } else {
+                ESP_LOGW(TAG, "HTTP read error: %d", read_len);
+            }
+            break;
+        }
+
+        esp_audio_simple_dec_raw_t raw = {};
+        raw.buffer = read_buf.data();
+        raw.len    = (uint32_t)read_len;
+        raw.consumed = 0;
+
+        while (raw.len > 0 && !url_playback_abort_.load()) {
+            esp_audio_simple_dec_out_t out = {};
+            out.buffer       = reinterpret_cast<uint8_t*>(pcm_raw.data());
+            out.len          = (uint32_t)(pcm_raw.size() * sizeof(int16_t));
+            out.decoded_size = 0;
+
+            esp_audio_err_t ret = esp_audio_simple_dec_process(simple_dec, &raw, &out);
+
+            // 移动已消费的数据
+            if (raw.consumed > 0) {
+                raw.buffer += raw.consumed;
+                raw.len    -= raw.consumed;
+                raw.consumed = 0;
+            }
+
+            if (ret == ESP_AUDIO_ERR_OK) {
+                if (out.decoded_size > 0) {
+                    // 获取采样率与声道数
+                    esp_audio_simple_dec_info_t info = {};
+                    esp_audio_simple_dec_get_info(simple_dec, &info);
+
+                    size_t samples = out.decoded_size / sizeof(int16_t);
+                    int src_rate = info.sample_rate > 0 ? (int)info.sample_rate : hw_rate;
+                    int src_ch   = info.channel     > 0 ? (int)info.channel     : 1;
+
+                    // 立体声 → 单声道
+                    std::vector<int16_t> mono;
+                    if (src_ch == 2 && samples >= 2) {
+                        mono.resize(samples / 2);
+                        for (size_t i = 0; i < mono.size(); ++i) {
+                            mono[i] = (int16_t)((pcm_raw[i * 2] + pcm_raw[i * 2 + 1]) / 2);
+                        }
+                    } else {
+                        mono.assign(pcm_raw.begin(), pcm_raw.begin() + samples);
+                    }
+
+                    // 重采样到硬件输出采样率
+                    std::vector<int16_t> final_pcm;
+                    if (src_rate != hw_rate) {
+                        if (url_resampler == nullptr || url_resampler_src_rate != src_rate) {
+                            if (url_resampler != nullptr) {
+                                esp_ae_rate_cvt_close(url_resampler);
+                                url_resampler = nullptr;
+                            }
+                            esp_ae_rate_cvt_cfg_t cfg =
+                                RATE_CVT_CFG(src_rate, hw_rate, ESP_AUDIO_MONO);
+                            esp_ae_rate_cvt_open(&cfg, &url_resampler);
+                            url_resampler_src_rate = src_rate;
+                            ESP_LOGI(TAG, "URL resampler created: %d -> %d Hz", src_rate, hw_rate);
+                        }
+                        if (url_resampler != nullptr) {
+                            uint32_t max_out = 0;
+                            esp_ae_rate_cvt_get_max_out_sample_num(
+                                url_resampler, (uint32_t)mono.size(), &max_out);
+                            final_pcm.resize(max_out);
+                            uint32_t actual = max_out;
+                            esp_ae_rate_cvt_process(url_resampler,
+                                                    (esp_ae_sample_t)mono.data(),
+                                                    (uint32_t)mono.size(),
+                                                    (esp_ae_sample_t)final_pcm.data(),
+                                                    &actual);
+                            final_pcm.resize(actual);
+                        } else {
+                            final_pcm = std::move(mono);
+                        }
+                    } else {
+                        final_pcm = std::move(mono);
+                    }
+
+                    if (!final_pcm.empty()) {
+                        PlayPcm(std::move(final_pcm), hw_rate, true);
+                    }
+                }
+            } else if (ret == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+                // 输入数据不够一个完整帧，保留未消费数据到下一轮 HTTP 读取
+                break;
+            } else {
+                ESP_LOGW(TAG, "Simple decoder error: 0x%x, skipping 1 byte", ret);
+                // 跳过 1 字节重新同步
+                raw.buffer += 1;
+                raw.len    -= 1;
+            }
+        }
+    }
+    // ---- 5. 清理 ----
+    if (url_resampler != nullptr) {
+        esp_ae_rate_cvt_close(url_resampler);
+    }
+    esp_audio_simple_dec_close(simple_dec);
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+
+    ESP_LOGI(TAG, "UrlDecodeTask stopped");
+    url_decode_task_handle_ = nullptr;
+}
+// =====================================================================
+// 以下为原有代码，保持不变
+// =====================================================================
 
 void AudioService::Initialize(AudioCodec* codec) {
     codec_ = codec;
@@ -123,7 +340,6 @@ void AudioService::Start() {
     esp_timer_start_periodic(audio_power_timer_, 1000000);
 
 #if CONFIG_USE_AUDIO_PROCESSOR
-    /* Start the audio input task */
     xTaskCreatePinnedToCore(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -132,7 +348,6 @@ void AudioService::Start() {
         },
         "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
 
-    /* Start the audio output task */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -141,7 +356,6 @@ void AudioService::Start() {
         },
         "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
 #else
-    /* Start the audio input task */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -150,7 +364,6 @@ void AudioService::Start() {
         },
         "audio_input", 2048 * 2, this, 8, &audio_input_task_handle_);
 
-    /* Start the audio output task */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -160,7 +373,6 @@ void AudioService::Start() {
         "audio_output", 2048, this, 4, &audio_output_task_handle_);
 #endif
 
-    /* Start the opus codec task */
     xTaskCreate(
         [](void* arg) {
             AudioService* audio_service = (AudioService*)arg;
@@ -173,6 +385,7 @@ void AudioService::Start() {
 void AudioService::Stop() {
     esp_timer_stop(audio_power_timer_);
     service_stopped_.store(true);
+    url_playback_abort_.store(true);
     xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
                                          AS_EVENT_AUDIO_PROCESSOR_RUNNING);
 
@@ -224,12 +437,10 @@ bool AudioService::ReadAudioData(std::vector<int16_t>& data, int sample_rate, in
         }
     }
 
-    /* Update the last input time */
     last_input_time_ = std::chrono::steady_clock::now();
     debug_statistics_.input_count++;
 
 #if CONFIG_USE_AUDIO_DEBUGGER
-    // 音频调试：发送原始音频数据
     if (audio_debugger_ == nullptr) {
         audio_debugger_ = std::make_unique<AudioDebugger>();
     }
@@ -250,8 +461,6 @@ void AudioService::AudioInputTask() {
             pdFALSE, portMAX_DELAY);
 
         if (service_stopped_.load()) {
-            // ADC continuous mode keeps its hardware mutex from start until stop,
-            // so the input task that started it must also stop it before exiting.
             if (codec_->input_enabled()) {
                 codec_->EnableInput(false);
             }
@@ -261,14 +470,11 @@ void AudioService::AudioInputTask() {
         if (bits & AS_EVENT_AUDIO_INPUT_STOP_REQUEST) {
             xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
 
-            // Recheck the active state in this task. Audio capture may have been
-            // enabled after the timer posted the stop request.
             bits = xEventGroupGetBits(event_group_);
             if ((bits & kAudioInputActiveBits) == 0) {
                 if (codec_->input_enabled()) {
                     codec_->EnableInput(false);
                 }
-                // Do not process the stale active bits returned by waitBits().
                 continue;
             }
         }
@@ -278,7 +484,6 @@ void AudioService::AudioInputTask() {
             continue;
         }
 
-        /* Used for audio testing in NetworkConfiguring mode by clicking the BOOT button */
         if (bits & AS_EVENT_AUDIO_TESTING_RUNNING) {
             bool testing_queue_full = false;
             {
@@ -293,7 +498,6 @@ void AudioService::AudioInputTask() {
             std::vector<int16_t> data;
             int samples = OPUS_FRAME_DURATION_MS * 16000 / 1000;
             if (ReadAudioData(data, 16000, samples)) {
-                // If input channels is 2, we need to fetch the left channel data
                 if (codec_->input_channels() == 2) {
                     auto mono_data = std::vector<int16_t>(data.size() / 2);
                     for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += 2) {
@@ -306,9 +510,8 @@ void AudioService::AudioInputTask() {
             }
         }
 
-        /* Feed the selected audio engine */
         if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
-            int samples = 160;  // 10ms
+            int samples = 160;
             std::vector<int16_t> data;
             if (ReadAudioData(data, 16000, samples)) {
                 audio_engine_->Feed(std::move(data));
@@ -316,7 +519,6 @@ void AudioService::AudioInputTask() {
             }
         }
 
-        // Read timeout/error should not terminate the input task.
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 
@@ -350,14 +552,12 @@ void AudioService::AudioOutputTask() {
 
         codec_->OutputData(task.pcm);
 
-        /* Update the last output time */
         last_output_time_ = std::chrono::steady_clock::now();
         debug_statistics_.playback_count++;
 
         bool notify_drained = false;
         lock.lock();
 #if CONFIG_USE_SERVER_AEC
-        /* Record the timestamp for server AEC */
         if (task.timestamp > 0) {
             if (timestamp_queue_.full()) {
                 timestamp_queue_.pop_front();
@@ -390,7 +590,6 @@ void AudioService::OpusCodecTask() {
             break;
         }
 
-        /* Decode the audio from decode queue */
         if (!audio_decode_queue_.empty() &&
             audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
             auto packet = std::move(audio_decode_queue_.front());
@@ -462,7 +661,6 @@ void AudioService::OpusCodecTask() {
             }
             lock.lock();
         }
-        /* Encode the audio to send queue */
         if (!audio_encode_queue_.empty()) {
             auto task = std::move(audio_encode_queue_.front());
             audio_encode_queue_.pop_front();
@@ -492,8 +690,6 @@ void AudioService::OpusCodecTask() {
                     if (task.type == kAudioTaskTypeEncodeToSendQueue) {
                         {
                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
-                            /* Never let a full send queue stall encoding: stale realtime
-                             * audio is useless to the server, so drop the oldest packet. */
                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
                                 audio_send_queue_.pop_front();
                             }
@@ -573,19 +769,13 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
 
     uint32_t dropped_total = 0;
     {
-        /* Push the task to the encode queue */
         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
 
-        /* If the task is to send queue, we need to set the timestamp */
         if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
             task.timestamp = timestamp_queue_.front();
             timestamp_queue_.pop_front();
         }
 
-        /* Microphone audio is realtime, so drop the oldest frame instead of blocking.
-         * Blocking here would stall the audio engine task (AFE fetch) and deadlock the
-         * whole input pipeline when the send queue stops being drained (e.g. network
-         * congestion or a failed UDP send). */
         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
             audio_encode_queue_.pop_front();
             dropped_total = ++debug_statistics_.encode_drop_count;
@@ -594,8 +784,6 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
         audio_queue_cv_.notify_all();
     }
 
-    /* Log outside the lock (UART writes are slow and would starve the codec task),
-     * at most once per second. */
     if (dropped_total > 0) {
         int64_t now = esp_timer_get_time();
         if (now - last_encode_drop_log_time_ >= 1000000) {
@@ -633,7 +821,6 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
         return false;
     }
 
-    // The caller is responsible for supplying mono PCM at the hardware output rate.
     if (sample_rate != codec_->output_sample_rate()) {
         ESP_LOGE(TAG, "PlayPcm sample-rate mismatch: got %d, expected %d", sample_rate,
                  codec_->output_sample_rate());
@@ -653,8 +840,6 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
         });
     }
 
-    // Stop() and ResetDecoder() advance the generation. Do not enqueue stale PCM
-    // after either operation has cancelled the current playback queue.
     if (service_stopped_.load() || generation != playback_generation_) {
         return false;
     }
@@ -785,7 +970,6 @@ void AudioService::EnableAudioTesting(bool enable) {
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
     } else {
         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
-        /* Copy audio_testing_queue_ to audio_decode_queue_ */
         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
         audio_decode_queue_.clear();
         audio_decode_queue_.swap(audio_testing_queue_);
@@ -885,12 +1069,9 @@ void AudioService::CheckAndUpdateAudioPowerState() {
     auto output_elapsed =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - last_output_time_).count();
     if (input_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->input_enabled()) {
-        // ADC continuous start/stop must run in the same task. Wake the audio
-        // input task instead of closing the codec from the esp_timer task.
         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
     }
     if (output_elapsed > AUDIO_POWER_TIMEOUT_MS && codec_->output_enabled()) {
-        // Keep TX clock when duplex RX is active; otherwise RX may stall on some boards.
         if (!(codec_->duplex() && codec_->input_enabled())) {
             codec_->EnableOutput(false);
         }

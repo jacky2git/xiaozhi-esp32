@@ -155,6 +155,8 @@ public:
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
 
+    // 在 audio_service.h 中添加
+    void PlayUrl(const std::string& url);
 private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
@@ -227,6 +229,11 @@ private:
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();
+    void UrlDecodeTask(std::string url);
+    std::atomic<bool> url_playback_abort_{false};
+    TaskHandle_t url_decode_task_handle_ = nullptr;
+
+
 };
 
 #endif

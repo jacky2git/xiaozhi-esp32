@@ -1208,6 +1208,9 @@ idf_component_register(SRCS ${SOURCES}
                         esp_netif
                         esp_eth
                         esp_adc
+                        esp_http_client
+                        espressif__esp_audio_codec
+                        espressif__esp_audio_effects
                         esp_driver_gpio
                         esp_driver_uart
                         esp_driver_spi
