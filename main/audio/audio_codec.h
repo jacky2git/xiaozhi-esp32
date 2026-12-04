@@ -26,6 +26,11 @@
 
 class AudioCodec {
 public:
+
+    virtual bool DrainOutputDma(uint32_t timeout_ms) {
+        (void)timeout_ms;
+        return false;
+    }
     AudioCodec();
     virtual ~AudioCodec();
     

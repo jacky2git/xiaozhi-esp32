@@ -16,6 +16,154 @@ NoAudioCodec::~NoAudioCodec() {
     }
 }
 
+bool IRAM_ATTR NoAudioCodec::OnTxDmaSent(
+    i2s_chan_handle_t,
+    i2s_event_data_t*,
+    void* user_ctx
+) {
+    auto* codec = static_cast<NoAudioCodec*>(user_ctx);
+
+    // ISR 只更新計數
+    codec->tx_dma_sent_count_.fetch_add(
+        1, std::memory_order_relaxed
+    );
+
+    // ISR-safe 通知
+    BaseType_t higher_priority_task_woken = pdFALSE;
+
+    if (codec->tx_dma_semaphore_ != nullptr) {
+        xSemaphoreGiveFromISR(
+            codec->tx_dma_semaphore_,
+            &higher_priority_task_woken
+        );
+    }
+
+    return higher_priority_task_woken == pdTRUE;
+}
+
+void NoAudioCodec::RegisterTxDmaCallback() {
+    tx_dma_semaphore_ = xSemaphoreCreateCounting(64, 0);
+    configASSERT(tx_dma_semaphore_ != nullptr);
+
+    i2s_event_callbacks_t callbacks = {};
+    callbacks.on_sent = &NoAudioCodec::OnTxDmaSent;
+
+    ESP_ERROR_CHECK(
+        i2s_channel_register_event_callback(
+            tx_handle_,
+            &callbacks,
+            this
+        )
+    );
+
+    ESP_LOGI(TAG, "I2S TX DMA callback registered");
+}
+
+
+bool NoAudioCodec::DrainOutputDma(uint32_t timeout_ms) {
+    if (tx_handle_ == nullptr ||
+        tx_dma_semaphore_ == nullptr ||
+        !output_enabled_) {
+        ESP_LOGE(TAG, "I2S DMA drain unavailable");
+        return false;
+    }
+
+    // Bread Compact WiFi LCD:
+    // 32-bit, MONO, 240 frames per DMA buffer.
+    // Six DMA buffers = 1440 int32 samples.
+    constexpr size_t kTailSamples =
+        AUDIO_CODEC_DMA_DESC_NUM *
+        AUDIO_CODEC_DMA_FRAME_NUM + 1;
+
+    // 最多六個既有描述子可能排在尾端資料前面，
+    // 再加上六個由本次補零寫入形成的完整 buffer。
+    constexpr uint32_t kRequiredCompletions =
+        AUDIO_CODEC_DMA_DESC_NUM * 2;
+
+    TickType_t timeout = pdMS_TO_TICKS(timeout_ms);
+    if (timeout == 0) {
+        timeout = 1;
+    }
+
+    const TickType_t started = xTaskGetTickCount();
+
+    // 必須鎖住整個操作，避免其他 Write() 插入 PCM。
+    // on_sent ISR 不會取得這把 mutex，因此不會死鎖。
+    std::lock_guard<std::mutex> lock(data_if_mutex_);
+
+    // 在寫入靜音之前取得基準值，
+    // 避免漏掉補零寫入期間已發生的 DMA callback。
+    const uint32_t start_count =
+        tx_dma_sent_count_.load(std::memory_order_acquire);
+
+    std::vector<int32_t> silence(kTailSamples, 0);
+
+    size_t bytes_written = 0;
+
+    esp_err_t err = i2s_channel_write(
+        tx_handle_,
+        silence.data(),
+        silence.size() * sizeof(int32_t),
+        &bytes_written,
+        timeout
+    );
+
+    const size_t expected_bytes =
+        silence.size() * sizeof(int32_t);
+
+    if (err != ESP_OK || bytes_written != expected_bytes) {
+        ESP_LOGE(
+            TAG,
+            "I2S DMA tail flush failed: err=%d written=%u expected=%u",
+            static_cast<int>(err),
+            static_cast<unsigned>(bytes_written),
+            static_cast<unsigned>(expected_bytes)
+        );
+        return false;
+    }
+
+    // 等待 DMA 真正完成，不是等待 i2s_channel_write() 返回。
+    while (true) {
+        const uint32_t completed =
+            tx_dma_sent_count_.load(std::memory_order_acquire);
+
+        const uint32_t delta =
+            static_cast<uint32_t>(completed - start_count);
+
+        if (delta >= kRequiredCompletions) {
+            break;
+        }
+
+        const TickType_t elapsed =
+            xTaskGetTickCount() - started;
+
+        if (elapsed >= timeout) {
+            ESP_LOGE(
+                TAG,
+                "I2S TX DMA drain timeout: completed=%u required=%u",
+                static_cast<unsigned>(delta),
+                static_cast<unsigned>(kRequiredCompletions)
+            );
+            return false;
+        }
+
+        const TickType_t remaining = timeout - elapsed;
+
+        // semaphore 只負責喚醒 task；
+        // 真正的完成數量以 atomic counter 為準。
+        xSemaphoreTake(tx_dma_semaphore_, remaining);
+    }
+
+    ESP_LOGI(
+        TAG,
+        "I2S TX DMA fully drained: %u callbacks",
+        static_cast<unsigned>(kRequiredCompletions)
+    );
+
+    return true;
+}
+
+
 NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_rate, gpio_num_t bclk, gpio_num_t ws, gpio_num_t dout, gpio_num_t din) {
     duplex_ = true;
     input_sample_rate_ = input_sample_rate;
@@ -71,6 +219,8 @@ NoAudioCodecDuplex::NoAudioCodecDuplex(int input_sample_rate, int output_sample_
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
+    RegisterTxDmaCallback();
+
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
     ESP_LOGI(TAG, "Duplex channels created");
 }
@@ -132,6 +282,7 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
+    RegisterTxDmaCallback();
 
     // Create a new channel for MIC
     chan_cfg.id = XIAOZHI_I2S_PORT(1);
@@ -201,7 +352,7 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
         }
     };
     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
-
+    RegisterTxDmaCallback();
     // Create a new channel for MIC
     chan_cfg.id = XIAOZHI_I2S_PORT(1);
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &rx_handle_));

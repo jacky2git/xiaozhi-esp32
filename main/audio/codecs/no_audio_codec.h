@@ -6,9 +6,22 @@
 #include <driver/gpio.h>
 #include <driver/i2s_pdm.h>
 #include <mutex>
+#include <freertos/semphr.h>
+#include <atomic>
+#include <esp_attr.h>
 
 class NoAudioCodec : public AudioCodec {
 protected:
+    SemaphoreHandle_t tx_dma_semaphore_ = nullptr;
+    std::atomic<uint32_t> tx_dma_sent_count_{0};
+
+    static bool IRAM_ATTR OnTxDmaSent(
+        i2s_chan_handle_t handle,
+        i2s_event_data_t* event,
+        void* user_ctx
+    );
+
+    void RegisterTxDmaCallback();
     std::mutex data_if_mutex_;
 
     virtual int Write(const int16_t* data, int samples) override;
@@ -17,6 +30,7 @@ protected:
     virtual void EnableOutput(bool enable) override;
 
 public:
+    bool DrainOutputDma(uint32_t timeout_ms) override;
     virtual ~NoAudioCodec();
 };
 
