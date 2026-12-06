@@ -1,0 +1,329 @@
+﻿
+  main\audio\audio_service.cc:267:        });
+  main\audio\audio_service.cc:268:        if (service_stopped_.load()) {
+  main\audio\audio_service.cc:269:            return;
+  main\audio\audio_service.cc:270:        }
+  main\audio\audio_service.cc:271:        url_playback_queue_.clear();
+> main\audio\audio_service.cc:272:        url_playback_paused_.store(false);
+  main\audio\audio_service.cc:273:        url_stream_active_.store(true);
+> main\audio\audio_service.cc:274:        url_music_active_.store(true);
+  main\audio\audio_service.cc:275:        playback_drained_notified_ = false;
+  main\audio\audio_service.cc:276:    }
+  main\audio\audio_service.cc:277:
+  main\audio\audio_service.cc:278:    // 新歌曲使用新的世代編號
+  main\audio\audio_service.cc:279:    url_playback_generation_.fetch_add(1);
+  main\audio\audio_service.cc:280:    url_playback_abort_.store(false);
+  main\audio\audio_service.cc:281:    url_task_active_.store(true);
+  main\audio\audio_service.cc:282:
+  main\audio\audio_service.cc:283:    auto* arg = new std::pair<AudioService*, std::string>(this, url);
+  main\audio\audio_service.cc:284:
+  main\audio\audio_service.cc:285:    BaseType_t ret = xTaskCreate(
+  main\audio\audio_service.cc:286:        [](void* p) {
+  main\audio\audio_service.cc:313:        bool notify_drained = false;
+  main\audio\audio_service.cc:314:
+  main\audio\audio_service.cc:315:        {
+  main\audio\audio_service.cc:316:            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:317:            url_stream_active_.store(false);
+> main\audio\audio_service.cc:318:            url_music_active_.store(false);
+  main\audio\audio_service.cc:319:
+  main\audio\audio_service.cc:320:            notify_drained = MarkPlaybackDrainedLocked();
+  main\audio\audio_service.cc:321:            audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:322:        }
+  main\audio\audio_service.cc:323:
+  main\audio\audio_service.cc:324:        if (notify_drained && callbacks_.on_playback_drained) {
+  main\audio\audio_service.cc:325:            callbacks_.on_playback_drained();
+  main\audio\audio_service.cc:326:        }
+  main\audio\audio_service.cc:327:    }
+  main\audio\audio_service.cc:328:}
+  main\audio\audio_service.cc:329:
+  main\audio\audio_service.cc:330:
+  main\audio\audio_service.cc:331:void AudioService::PauseUrl() {
+> main\audio\audio_service.cc:332:    if (!url_music_active_.load()) {
+  main\audio\audio_service.cc:333:        return;
+  main\audio\audio_service.cc:334:    }
+  main\audio\audio_service.cc:335:
+  main\audio\audio_service.cc:336:    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+> main\audio\audio_service.cc:337:    if (!url_music_active_.load()) {
+  main\audio\audio_service.cc:338:        return;
+  main\audio\audio_service.cc:339:    }
+  main\audio\audio_service.cc:340:
+> main\audio\audio_service.cc:341:    if (!url_playback_paused_.exchange(true)) {
+  main\audio\audio_service.cc:342:        ESP_LOGI(TAG, "YouTube pause requested");
+  main\audio\audio_service.cc:343:    }
+  main\audio\audio_service.cc:344:
+  main\audio\audio_service.cc:345:    // 等目前正在呼叫 OutputData 的 URL PCM 區塊返回。
+  main\audio\audio_service.cc:346:    // 不停用 I2S，也不碰 DMA；已交給硬體的尾端資料仍可能自然播完。
+  main\audio\audio_service.cc:347:    audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:348:    audio_queue_cv_.wait(lock, [this]() {
+  main\audio\audio_service.cc:349:        return !url_output_in_flight_ || service_stopped_.load();
+  main\audio\audio_service.cc:350:    });
+  main\audio\audio_service.cc:351:
+  main\audio\audio_service.cc:352:    ESP_LOGI(TAG, "YouTube playback paused at PCM queue boundary");
+  main\audio\audio_service.cc:353:}
+  main\audio\audio_service.cc:354:
+  main\audio\audio_service.cc:355:void AudioService::ResumeUrl() {
+> main\audio\audio_service.cc:356:    if (!url_music_active_.load()) {
+  main\audio\audio_service.cc:357:        return;
+  main\audio\audio_service.cc:358:    }
+  main\audio\audio_service.cc:359:
+> main\audio\audio_service.cc:360:    const bool was_paused = url_playback_paused_.exchange(false);
+  main\audio\audio_service.cc:361:    if (was_paused) {
+  main\audio\audio_service.cc:362:        ESP_LOGI(TAG, "YouTube resume requested");
+  main\audio\audio_service.cc:363:        audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:364:    }
+  main\audio\audio_service.cc:365:}
+  main\audio\audio_service.cc:366:
+  main\audio\audio_service.cc:367:void AudioService::UrlDecodeTask(std::string url) {
+  main\audio\audio_service.cc:368:    ESP_LOGI(TAG, "UrlDecodeTask started: %s", url.c_str());
+  main\audio\audio_service.cc:369:
+  main\audio\audio_service.cc:370:    // 統一處理 URL 任務結束
+  main\audio\audio_service.cc:371:    auto finish_stream = [this]() {
+  main\audio\audio_service.cc:372:        bool notify_drained = false;
+  main\audio\audio_service.cc:442:    auto wait_until_url_resumed = [this]() -> bool {
+  main\audio\audio_service.cc:443:        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:444:        audio_queue_cv_.wait(lock, [this]() {
+  main\audio\audio_service.cc:445:            return service_stopped_.load() ||
+  main\audio\audio_service.cc:446:                   url_playback_abort_.load() ||
+> main\audio\audio_service.cc:447:                   !url_playback_paused_.load();
+  main\audio\audio_service.cc:448:        });
+  main\audio\audio_service.cc:449:        return !service_stopped_.load() && !url_playback_abort_.load();
+  main\audio\audio_service.cc:450:    };
+  main\audio\audio_service.cc:451:
+  main\audio\audio_service.cc:452:    // ---- 4. 主循环：拉流 → 解码 → 处理 → 播放 ----
+  main\audio\audio_service.cc:453:    while (!url_playback_abort_.load()) {
+  main\audio\audio_service.cc:454:        if (!wait_until_url_resumed()) {
+  main\audio\audio_service.cc:455:            break;
+  main\audio\audio_service.cc:456:        }
+  main\audio\audio_service.cc:457:
+  main\audio\audio_service.cc:458:        int read_len = esp_http_client_read(client,reinterpret_cast<char*>(read_buf.data()),read_buf.size());
+  main\audio\audio_service.cc:459:        // HTTP 暫時沒有資料：不是串流結束，繼續等待
+  main\audio\audio_service.cc:797:    audio_engine_ = std::make_unique<AfeAudioEngine>();
+  main\audio\audio_service.cc:798:#else
+  main\audio\audio_service.cc:799:    audio_engine_ = std::make_unique<LiteAudioEngine>();
+  main\audio\audio_service.cc:800:#endif
+  main\audio\audio_service.cc:801:    audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+> main\audio\audio_service.cc:802:        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+  main\audio\audio_service.cc:803:    });
+  main\audio\audio_service.cc:804:    audio_engine_->OnVadStateChange([this](bool speaking) {
+> main\audio\audio_service.cc:805:    if (url_music_active_.load()) {
+  main\audio\audio_service.cc:806:        voice_detected_ = false;
+  main\audio\audio_service.cc:807:        return;
+  main\audio\audio_service.cc:808:    }
+  main\audio\audio_service.cc:809:
+  main\audio\audio_service.cc:810:    voice_detected_ = speaking;
+  main\audio\audio_service.cc:811:
+  main\audio\audio_service.cc:812:    if (callbacks_.on_vad_change) {
+  main\audio\audio_service.cc:813:        callbacks_.on_vad_change(speaking);
+  main\audio\audio_service.cc:814:    }
+  main\audio\audio_service.cc:815:});
+  main\audio\audio_service.cc:816:    audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
+  main\audio\audio_service.cc:817:        xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+  main\audio\audio_service.cc:844:
+  main\audio\audio_service.cc:845:#if CONFIG_USE_AUDIO_PROCESSOR
+  main\audio\audio_service.cc:846:    xTaskCreatePinnedToCore(
+  main\audio\audio_service.cc:847:        [](void* arg) {
+  main\audio\audio_service.cc:848:            AudioService* audio_service = (AudioService*)arg;
+> main\audio\audio_service.cc:849:            audio_service->AudioInputTask();
+  main\audio\audio_service.cc:850:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:851:        },
+  main\audio\audio_service.cc:852:        "audio_input", 2048 * 3, this, 8, &audio_input_task_handle_, 0);
+  main\audio\audio_service.cc:853:
+  main\audio\audio_service.cc:854:    xTaskCreate(
+  main\audio\audio_service.cc:855:        [](void* arg) {
+  main\audio\audio_service.cc:856:            AudioService* audio_service = (AudioService*)arg;
+  main\audio\audio_service.cc:857:            audio_service->AudioOutputTask();
+  main\audio\audio_service.cc:858:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:859:        },
+  main\audio\audio_service.cc:860:        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+  main\audio\audio_service.cc:861:#else
+  main\audio\audio_service.cc:862:    xTaskCreate(
+  main\audio\audio_service.cc:863:        [](void* arg) {
+  main\audio\audio_service.cc:864:            AudioService* audio_service = (AudioService*)arg;
+> main\audio\audio_service.cc:865:            audio_service->AudioInputTask();
+  main\audio\audio_service.cc:866:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:867:        },
+  main\audio\audio_service.cc:868:        "audio_input", 2048 * 2, this, 8, &audio_input_task_handle_);
+  main\audio\audio_service.cc:869:
+  main\audio\audio_service.cc:870:    xTaskCreate(
+  main\audio\audio_service.cc:871:        [](void* arg) {
+  main\audio\audio_service.cc:872:            AudioService* audio_service = (AudioService*)arg;
+  main\audio\audio_service.cc:873:            audio_service->AudioOutputTask();
+  main\audio\audio_service.cc:874:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:875:        },
+  main\audio\audio_service.cc:876:        "audio_output", 2048, this, 4, &audio_output_task_handle_);
+  main\audio\audio_service.cc:877:#endif
+  main\audio\audio_service.cc:914:
+  main\audio\audio_service.cc:915:            audio_encode_queue_.clear();
+  main\audio\audio_service.cc:916:            audio_decode_queue_.clear();
+  main\audio\audio_service.cc:917:            audio_playback_queue_.clear();
+  main\audio\audio_service.cc:918:            url_playback_queue_.clear();
+> main\audio\audio_service.cc:919:            url_playback_paused_.store(false);
+  main\audio\audio_service.cc:920:            audio_testing_queue_.clear();
+  main\audio\audio_service.cc:921:
+  main\audio\audio_service.cc:922:            notify_drained = MarkPlaybackDrainedLocked();
+  main\audio\audio_service.cc:923:            audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:924:        }
+  main\audio\audio_service.cc:925:    }
+  main\audio\audio_service.cc:926:
+  main\audio\audio_service.cc:927:    // 不持有 url_task_mutex_ 或 audio_queue_mutex_ 時才呼叫 callback
+  main\audio\audio_service.cc:928:    if (notify_drained && callbacks_.on_playback_drained) {
+  main\audio\audio_service.cc:929:        callbacks_.on_playback_drained();
+  main\audio\audio_service.cc:930:    }
+  main\audio\audio_service.cc:931:}
+  main\audio\audio_service.cc:968:
+  main\audio\audio_service.cc:969:#if CONFIG_USE_AUDIO_DEBUGGER
+  main\audio\audio_service.cc:970:    if (audio_debugger_ == nullptr) {
+  main\audio\audio_service.cc:971:        audio_debugger_ = std::make_unique<AudioDebugger>();
+  main\audio\audio_service.cc:972:    }
+> main\audio\audio_service.cc:973:    audio_debugger_->Feed(data);
+  main\audio\audio_service.cc:974:#endif
+  main\audio\audio_service.cc:975:
+  main\audio\audio_service.cc:976:    return true;
+  main\audio\audio_service.cc:977:}
+  main\audio\audio_service.cc:978:
+> main\audio\audio_service.cc:979:void AudioService::AudioInputTask() {
+  main\audio\audio_service.cc:980:    constexpr EventBits_t kAudioInputActiveBits = AS_EVENT_AUDIO_TESTING_RUNNING |
+  main\audio\audio_service.cc:981:                                                  AS_EVENT_WAKE_WORD_RUNNING |
+  main\audio\audio_service.cc:982:                                                  AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+  main\audio\audio_service.cc:983:
+  main\audio\audio_service.cc:984:    while (true) {
+  main\audio\audio_service.cc:985:        EventBits_t bits = xEventGroupWaitBits(
+  main\audio\audio_service.cc:986:            event_group_, kAudioInputActiveBits | AS_EVENT_AUDIO_INPUT_STOP_REQUEST, pdFALSE,
+  main\audio\audio_service.cc:987:            pdFALSE, portMAX_DELAY);
+  main\audio\audio_service.cc:988:
+  main\audio\audio_service.cc:989:        if (service_stopped_.load()) {
+  main\audio\audio_service.cc:990:            if (codec_->input_enabled()) {
+  main\audio\audio_service.cc:991:                codec_->EnableInput(false);
+  main\audio\audio_service.cc:1029:                    for (size_t i = 0, j = 0; i < mono_data.size(); ++i, j += 2) {
+  main\audio\audio_service.cc:1030:                        mono_data[i] = data[j];
+  main\audio\audio_service.cc:1031:                    }
+  main\audio\audio_service.cc:1032:                    data = std::move(mono_data);
+  main\audio\audio_service.cc:1033:                }
+> main\audio\audio_service.cc:1034:                PushTaskToEncodeQueue(kAudioTaskTypeEncodeToTestingQueue, std::move(data));
+  main\audio\audio_service.cc:1035:                continue;
+  main\audio\audio_service.cc:1036:            }
+  main\audio\audio_service.cc:1037:        }
+  main\audio\audio_service.cc:1038:
+  main\audio\audio_service.cc:1039:        if (bits & (AS_EVENT_WAKE_WORD_RUNNING | AS_EVENT_AUDIO_PROCESSOR_RUNNING)) {
+  main\audio\audio_service.cc:1040:            int samples = 160;
+  main\audio\audio_service.cc:1041:            std::vector<int16_t> data;
+  main\audio\audio_service.cc:1042:            if (ReadAudioData(data, 16000, samples)) {
+> main\audio\audio_service.cc:1043:                audio_engine_->Feed(std::move(data));
+  main\audio\audio_service.cc:1044:                continue;
+  main\audio\audio_service.cc:1045:            }
+  main\audio\audio_service.cc:1046:        }
+  main\audio\audio_service.cc:1047:
+  main\audio\audio_service.cc:1048:        vTaskDelay(pdMS_TO_TICKS(10));
+  main\audio\audio_service.cc:1049:    }
+  main\audio\audio_service.cc:1050:
+  main\audio\audio_service.cc:1051:    ESP_LOGW(TAG, "Audio input task stopped");
+  main\audio\audio_service.cc:1052:}
+  main\audio\audio_service.cc:1053:
+  main\audio\audio_service.cc:1054:void AudioService::AudioOutputTask() {
+  main\audio\audio_service.cc:1055:    while (true) {
+  main\audio\audio_service.cc:1057:
+  main\audio\audio_service.cc:1058:        // 對話/TTS 一律優先；YouTube 暫停時只等待一般播放佇列。
+  main\audio\audio_service.cc:1059:        audio_queue_cv_.wait(lock, [this]() {
+  main\audio\audio_service.cc:1060:            return service_stopped_.load() ||
+  main\audio\audio_service.cc:1061:                   !audio_playback_queue_.empty() ||
+> main\audio\audio_service.cc:1062:                   (!url_playback_paused_.load() && !url_playback_queue_.empty());
+  main\audio\audio_service.cc:1063:        });
+  main\audio\audio_service.cc:1064:
+  main\audio\audio_service.cc:1065:        if (service_stopped_.load()) {
+  main\audio\audio_service.cc:1066:            break;
+  main\audio\audio_service.cc:1067:        }
+  main\audio\audio_service.cc:1068:
+  main\audio\audio_service.cc:1069:        AudioTask task;
+  main\audio\audio_service.cc:1070:        const bool is_url_task =
+  main\audio\audio_service.cc:1071:            audio_playback_queue_.empty() && !url_playback_queue_.empty();
+  main\audio\audio_service.cc:1072:
+  main\audio\audio_service.cc:1073:        if (is_url_task) {
+  main\audio\audio_service.cc:1074:            task = std::move(url_playback_queue_.front());
+  main\audio\audio_service.cc:1317:            ESP_LOGE(TAG, "Failed to create output resampler, error code: %d", resampler_ret);
+  main\audio\audio_service.cc:1318:        }
+  main\audio\audio_service.cc:1319:    }
+  main\audio\audio_service.cc:1320:}
+  main\audio\audio_service.cc:1321:
+> main\audio\audio_service.cc:1322:void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
+  main\audio\audio_service.cc:1323:    AudioTask task;
+  main\audio\audio_service.cc:1324:    task.type = type;
+  main\audio\audio_service.cc:1325:    task.pcm = std::move(pcm);
+  main\audio\audio_service.cc:1326:
+  main\audio\audio_service.cc:1327:    uint32_t dropped_total = 0;
+  main\audio\audio_service.cc:1328:    {
+  main\audio\audio_service.cc:1329:        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:1330:
+  main\audio\audio_service.cc:1331:        if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
+  main\audio\audio_service.cc:1332:            task.timestamp = timestamp_queue_.front();
+  main\audio\audio_service.cc:1333:            timestamp_queue_.pop_front();
+  main\audio\audio_service.cc:1334:        }
+  main\audio\audio_service.cc:1335:
+  main\audio\audio_service.cc:1336:        // YouTube 播放期間，不將一般語音送入 Opus 傳送佇列。
+  main\audio\audio_service.cc:1337:        // 時間戳已先取出，避免 Server AEC 時間戳殘留。
+  main\audio\audio_service.cc:1338:        if (type == kAudioTaskTypeEncodeToSendQueue &&
+> main\audio\audio_service.cc:1339:           url_music_active_.load()) {
+  main\audio\audio_service.cc:1340:              return;
+  main\audio\audio_service.cc:1341:        }
+  main\audio\audio_service.cc:1342:
+  main\audio\audio_service.cc:1343:        if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+  main\audio\audio_service.cc:1344:            audio_encode_queue_.pop_front();
+  main\audio\audio_service.cc:1345:            dropped_total = ++debug_statistics_.encode_drop_count;
+  main\audio\audio_service.cc:1346:        }
+  main\audio\audio_service.cc:1347:        audio_encode_queue_.push_back(std::move(task));
+  main\audio\audio_service.cc:1348:        audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:1349:    }
+  main\audio\audio_service.cc:1350:
+  main\audio\audio_service.cc:1351:    if (dropped_total > 0) {
+  main\audio\audio_service.cc:1392:    }
+  main\audio\audio_service.cc:1393:
+  main\audio\audio_service.cc:1394:    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:1395:    const uint32_t generation = url_playback_generation_.load();
+  main\audio\audio_service.cc:1396:
+> main\audio\audio_service.cc:1397:    if (url_playback_queue_.full() || url_playback_paused_.load()) {
+  main\audio\audio_service.cc:1398:        if (!wait) {
+  main\audio\audio_service.cc:1399:            return false;
+  main\audio\audio_service.cc:1400:        }
+  main\audio\audio_service.cc:1401:        audio_queue_cv_.wait(lock, [this, generation]() {
+  main\audio\audio_service.cc:1402:            return service_stopped_.load() ||
+  main\audio\audio_service.cc:1403:                   url_playback_abort_.load() ||
+  main\audio\audio_service.cc:1404:                   generation != url_playback_generation_.load() ||
+> main\audio\audio_service.cc:1405:                   (!url_playback_paused_.load() && !url_playback_queue_.full());
+  main\audio\audio_service.cc:1406:        });
+  main\audio\audio_service.cc:1407:    }
+  main\audio\audio_service.cc:1408:
+  main\audio\audio_service.cc:1409:    if (service_stopped_.load() ||
+  main\audio\audio_service.cc:1410:        url_playback_abort_.load() ||
+  main\audio\audio_service.cc:1411:        generation != url_playback_generation_.load() ||
+> main\audio\audio_service.cc:1412:        url_playback_paused_.load()) {
+  main\audio\audio_service.cc:1413:        return false;
+  main\audio\audio_service.cc:1414:    }
+  main\audio\audio_service.cc:1415:
+  main\audio\audio_service.cc:1416:    AudioTask task;
+  main\audio\audio_service.cc:1417:    task.type = kAudioTaskTypePcmPlayback;
+  main\audio\audio_service.cc:1418:    task.pcm = std::move(pcm);
+  main\audio\audio_service.cc:1419:
+  main\audio\audio_service.cc:1420:    // 標記這段 PCM 來自 YouTube URL 音樂
+  main\audio\audio_service.cc:1421:    task.is_url_music = true;
+  main\audio\audio_service.cc:1422:    task.url_generation = url_playback_generation_.load();
+  main\audio\audio_service.cc:1423:
+  main\audio\audio_service.cc:1424:    if (!url_playback_queue_.push_back(std::move(task))) {
+  main\audio\audio_service.cc:1635:    if (!IsPlaybackDrainedLocked()) {
+  main\audio\audio_service.cc:1636:        return false;
+  main\audio\audio_service.cc:1637:    }
+  main\audio\audio_service.cc:1638:
+  main\audio\audio_service.cc:1639:    // URL 解碼已結束，而且最後一段 PCM 已經播放完成。
+> main\audio\audio_service.cc:1640:    url_music_active_.store(false);
+  main\audio\audio_service.cc:1641:
+  main\audio\audio_service.cc:1642:    if (playback_drained_notified_) {
+  main\audio\audio_service.cc:1643:        return false;
+  main\audio\audio_service.cc:1644:    }
+  main\audio\audio_service.cc:1645:
+  main\audio\audio_service.cc:1646:    playback_drained_notified_ = true;
+  main\audio\audio_service.cc:1647:    return true;
+  main\audio\audio_service.cc:1648:}
+  main\audio\audio_service.cc:1649:
+  main\audio\audio_service.cc:1650:void AudioService::CheckAndUpdateAudioPowerState() {
+  main\audio\audio_service.cc:1651:    auto now = std::chrono::steady_clock::now();
+  main\audio\audio_service.cc:1652:    auto input_elapsed =
+
+
