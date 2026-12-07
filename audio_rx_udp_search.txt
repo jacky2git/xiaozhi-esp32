@@ -1,0 +1,404 @@
+﻿=== 1. MQTT_AUDIO_RX / OnIncomingAudio / UDP Receive ===
+
+  main\protocols\mqtt_protocol.cc:406:            std::lock_guard<std::mutex> lock(channel_mutex_);
+  main\protocols\mqtt_protocol.cc:407:            if (sequence <= remote_sequence_) {
+  main\protocols\mqtt_protocol.cc:408:                ++rx_sequence_duplicates_;
+  main\protocols\mqtt_protocol.cc:409:                ESP_LOGW(TAG,
+  main\protocols\mqtt_protocol.cc:410:                         "MQTT_AUDIO_RX_DUP sequence=%lu last=%lu duplicates=%lu",
+  main\protocols\mqtt_protocol.cc:411:                         (unsigned long)sequence, (unsigned long)remote_sequence_,
+  main\protocols\mqtt_protocol.cc:412:                         (unsigned long)rx_sequence_duplicates_);
+  main\protocols\mqtt_protocol.cc:413:                return;
+  main\protocols\mqtt_protocol.cc:414:            }
+  main\protocols\mqtt_protocol.cc:415:            if (sequence != remote_sequence_ + 1) {
+  main\protocols\mqtt_protocol.cc:416:                ++rx_sequence_gaps_;
+  main\protocols\mqtt_protocol.cc:417:                ESP_LOGW(TAG,
+> main\protocols\mqtt_protocol.cc:418:                         "MQTT_AUDIO_RX_GAP sequence=%lu expected=%lu delta=%lu gaps=%lu rx_packets=%lu",
+  main\protocols\mqtt_protocol.cc:419:                         (unsigned long)sequence, (unsigned long)(remote_sequence_ + 1),
+  main\protocols\mqtt_protocol.cc:420:                         (unsigned long)(sequence - remote_sequence_ - 1),
+  main\protocols\mqtt_protocol.cc:421:                         (unsigned long)rx_sequence_gaps_,
+  main\protocols\mqtt_protocol.cc:422:                         (unsigned long)rx_audio_packets_);
+  main\protocols\mqtt_protocol.cc:423:            }
+  main\protocols\mqtt_protocol.cc:424:        }
+  main\protocols\mqtt_protocol.cc:425:
+  main\protocols\mqtt_protocol.cc:426:        const size_t decrypted_size = payload_len;
+  main\protocols\mqtt_protocol.cc:427:        auto nonce = reinterpret_cast<const uint8_t*>(data.data());
+  main\protocols\mqtt_protocol.cc:428:        auto encrypted = reinterpret_cast<const uint8_t*>(data.data() + kAudioHeaderSize);
+  main\protocols\mqtt_protocol.cc:429:        auto packet = std::make_unique<AudioStreamPacket>();
+  main\protocols\mqtt_protocol.cc:430:        packet->sample_rate = server_sample_rate_;
+  main\protocols\mqtt_protocol.cc:431:        packet->frame_duration = server_frame_duration_;
+  main\protocols\mqtt_protocol.cc:432:        packet->timestamp = timestamp;
+  main\protocols\mqtt_protocol.cc:433:        packet->payload.resize(decrypted_size);
+  main\protocols\mqtt_protocol.cc:434:        if (!CryptAesCtr(encrypted, decrypted_size, nonce,
+  main\protocols\mqtt_protocol.cc:435:                         reinterpret_cast<uint8_t*>(packet->payload.data()))) {
+  main\protocols\mqtt_protocol.cc:436:            ESP_LOGE(TAG, "Failed to decrypt audio data");
+  main\protocols\mqtt_protocol.cc:437:            return;
+  main\protocols\mqtt_protocol.cc:438:        }
+  main\protocols\mqtt_protocol.cc:439:        {
+  main\protocols\mqtt_protocol.cc:440:            std::lock_guard<std::mutex> lock(channel_mutex_);
+  main\protocols\mqtt_protocol.cc:441:            if (sequence <= remote_sequence_) {
+  main\protocols\mqtt_protocol.cc:442:                return;
+  main\protocols\mqtt_protocol.cc:443:            }
+  main\protocols\mqtt_protocol.cc:444:            remote_sequence_ = sequence;
+  main\protocols\mqtt_protocol.cc:445:            ++rx_audio_packets_;
+  main\protocols\mqtt_protocol.cc:446:            if (rx_audio_packets_ == 1 || (rx_audio_packets_ % 50) == 0) {
+  main\protocols\mqtt_protocol.cc:447:                ESP_LOGI(TAG,
+> main\protocols\mqtt_protocol.cc:448:                         "MQTT_AUDIO_RX packet_count=%lu sequence=%lu timestamp=%lu",
+  main\protocols\mqtt_protocol.cc:449:                         (unsigned long)rx_audio_packets_, (unsigned long)sequence,
+  main\protocols\mqtt_protocol.cc:450:                         (unsigned long)timestamp);
+  main\protocols\mqtt_protocol.cc:451:            }
+  main\protocols\mqtt_protocol.cc:452:        }
+  main\protocols\mqtt_protocol.cc:453:        last_incoming_time_ = std::chrono::steady_clock::now();
+  main\protocols\mqtt_protocol.cc:454:        if (on_incoming_audio_ != nullptr) {
+  main\protocols\mqtt_protocol.cc:455:            on_incoming_audio_(std::move(packet));
+  main\protocols\mqtt_protocol.cc:456:        }
+  main\protocols\mqtt_protocol.cc:457:    });
+  main\protocols\mqtt_protocol.cc:458:
+  main\protocols\mqtt_protocol.cc:459:    if (auto connected = udp->Connect(udp_server_, udp_port_); !connected) {
+  main\protocols\mqtt_protocol.cc:460:        ESP_LOGE(TAG, "Failed to connect UDP audio channel: %s",
+  main\protocols\mqtt_protocol.cc:461:                 connected.error().ToString().c_str());
+  main\protocols\mqtt_protocol.cc:462:        return false;
+  main\protocols\mqtt_protocol.cc:463:    }
+  main\protocols\mqtt_protocol.cc:464:    {
+  main\protocols\mqtt_protocol.cc:465:        std::lock_guard<std::mutex> lock(channel_mutex_);
+  main\protocols\mqtt_protocol.cc:466:        udp_ = std::move(udp);
+  main\protocols\mqtt_protocol.cc:467:    }
+  main\protocols\mqtt_protocol.cc:468:    if (probe != nullptr) {
+  main\protocols\mqtt_protocol.cc:469:        if (probe_timer_ == nullptr) {
+  main\protocols\mqtt_protocol.cc:470:            const esp_timer_create_args_t args = {
+  main\protocols\mqtt_protocol.cc:471:                .callback =
+  main\protocols\mqtt_protocol.cc:472:                    [](void*) {
+  main\protocols\mqtt_protocol.cc:473:                        // No protocol pointer escapes: an in-flight callback after close
+
+=== 2. class Udp / recvfrom / OnData / OnReceive ===
+  main\protocols\mqtt_protocol.cc:219:    constexpr size_t kAudioHeaderSize = 16;
+  main\protocols\mqtt_protocol.cc:220:
+  main\protocols\mqtt_protocol.cc:221:    // Keep the critical section short: only snapshot the channel state here.
+> main\protocols\mqtt_protocol.cc:222:    // udp->Send() below may block waiting for the modem, and the UDP receive
+  main\protocols\mqtt_protocol.cc:223:    // callback needs channel_mutex_ on the modem's AT event task.
+  main\protocols\mqtt_protocol.cc:224:    std::shared_ptr<Udp> udp;
+  main\protocols\mqtt_protocol.cc:225:    std::string nonce;
+  main\protocols\mqtt_protocol.cc:226:    uint32_t sequence;
+  main\protocols\mqtt_protocol.cc:227:    {
+  main\protocols\mqtt_protocol.cc:228:        std::lock_guard<std::mutex> lock(channel_mutex_);
+  main\protocols\mqtt_protocol.cc:229:        if (udp_ == nullptr) {
+  main\protocols\mqtt_protocol.cc:230:            return false;
+  main\protocols\mqtt_protocol.h:47:    std::mutex crypto_mutex_;
+  main\protocols\mqtt_protocol.h:48:    std::unique_ptr<Mqtt> mqtt_;
+  main\protocols\mqtt_protocol.h:49:    // Shared so SendAudio() can hold a reference and call Send() without
+> main\protocols\mqtt_protocol.h:50:    // holding channel_mutex_; the UDP receive callback (run on the modem's
+  main\protocols\mqtt_protocol.h:51:    // AT event task) also needs that mutex, so holding it across a blocking
+  main\protocols\mqtt_protocol.h:52:    // Send() would stall AT response parsing and cause spurious timeouts.
+  main\protocols\mqtt_protocol.h:53:    std::shared_ptr<Udp> udp_;
+  main\protocols\mqtt_protocol.h:54:    psa_key_id_t aes_key_id_ = PSA_KEY_ID_NULL;
+  main\protocols\mqtt_protocol.h:55:    std::string aes_nonce_;
+  main\protocols\mqtt_protocol.h:56:    std::string udp_server_;
+  main\protocols\mqtt_protocol.h:57:    int udp_port_;
+  main\protocols\mqtt_protocol.h:58:    uint32_t local_sequence_;
+  main\protocols\udp_probe.h:6:#include <limits>
+  main\protocols\udp_probe.h:7:
+  main\protocols\udp_probe.h:8:// The caller authenticates packets and serializes access. Times are monotonic microseconds.
+> main\protocols\udp_probe.h:9:class UdpProbe {
+  main\protocols\udp_probe.h:10:public:
+  main\protocols\udp_probe.h:11:    static constexpr int64_t kIntervalUs = 15000000;
+  main\protocols\udp_probe.h:12:    enum class Action { None, Send, Failed };
+  main\protocols\udp_probe.h:13:    explicit UdpProbe(const uint8_t* ssrc) {
+  main\protocols\udp_probe.h:14:        packet_[0] = 0x02;
+  main\protocols\udp_probe.h:15:        packet_[3] = 16;
+  main\protocols\udp_probe.h:16:        memcpy(packet_.data() + 4, ssrc, 4);
+  main\protocols\udp_probe.h:17:    }
+  main\protocols\websocket_protocol.cc:105:    websocket_->SetHeader("Device-Id", SystemInfo::GetMacAddress().c_str());
+  main\protocols\websocket_protocol.cc:106:    websocket_->SetHeader("Client-Id", Board::GetInstance().GetUuid().c_str());
+  main\protocols\websocket_protocol.cc:107:
+> main\protocols\websocket_protocol.cc:108:    websocket_->OnData([this](const char* data, size_t len, bool binary) {
+  main\protocols\websocket_protocol.cc:109:        if (binary) {
+  main\protocols\websocket_protocol.cc:110:            if (on_incoming_audio_ != nullptr) {
+  main\protocols\websocket_protocol.cc:111:                if (version_ == 2) {
+  main\protocols\websocket_protocol.cc:112:                    BinaryProtocol2* bp2 = (BinaryProtocol2*)data;
+  main\protocols\websocket_protocol.cc:113:                    bp2->version = ntohs(bp2->version);
+  main\protocols\websocket_protocol.cc:114:                    bp2->type = ntohs(bp2->type);
+  main\protocols\websocket_protocol.cc:115:                    bp2->timestamp = ntohl(bp2->timestamp);
+  main\protocols\websocket_protocol.cc:116:                    bp2->payload_size = ntohl(bp2->payload_size);
+
+=== 3. AudioOutputTask / AudioDecodeTask / OutputData / PlayUrl / i2s_channel_write ===
+  main\audio\codecs\no_audio_codec.cc:101:    size_t bytes_written = 0;
+  main\audio\codecs\no_audio_codec.cc:102:
+> main\audio\codecs\no_audio_codec.cc:103:    esp_err_t err = i2s_channel_write(
+  main\audio\codecs\no_audio_codec.cc:104:        tx_handle_,
+  main\audio\codecs\no_audio_codec.cc:105:        silence.data(),
+  main\audio\codecs\no_audio_codec.cc:106:        silence.size() * sizeof(int32_t),
+  main\audio\codecs\no_audio_codec.cc:107:        &bytes_written,
+  main\audio\codecs\no_audio_codec.cc:108:        timeout
+  main\audio\codecs\no_audio_codec.cc:109:    );
+  main\audio\codecs\no_audio_codec.cc:110:
+  main\audio\codecs\no_audio_codec.cc:111:    const size_t expected_bytes =
+  main\audio\codecs\no_audio_codec.cc:123:    }
+  main\audio\codecs\no_audio_codec.cc:124:
+> main\audio\codecs\no_audio_codec.cc:125:    // 等待 DMA 真正完成，不是等待 i2s_channel_write() 返回。
+  main\audio\codecs\no_audio_codec.cc:126:    while (true) {
+  main\audio\codecs\no_audio_codec.cc:127:        const uint32_t completed =
+  main\audio\codecs\no_audio_codec.cc:128:            tx_dma_sent_count_.load(std::memory_order_acquire);
+  main\audio\codecs\no_audio_codec.cc:129:
+  main\audio\codecs\no_audio_codec.cc:130:        const uint32_t delta =
+  main\audio\codecs\no_audio_codec.cc:131:            static_cast<uint32_t>(completed - start_count);
+  main\audio\codecs\no_audio_codec.cc:132:
+  main\audio\codecs\no_audio_codec.cc:133:        if (delta >= kRequiredCompletions) {
+  main\audio\codecs\no_audio_codec.cc:386:
+  main\audio\codecs\no_audio_codec.cc:387:    size_t bytes_written;
+> main\audio\codecs\no_audio_codec.cc:388:    ESP_ERROR_CHECK(i2s_channel_write(tx_handle_, buffer.data(), samples * sizeof(int32_t), &bytes_written, portMAX_DELAY));
+  main\audio\codecs\no_audio_codec.cc:389:    return bytes_written / sizeof(int32_t);
+  main\audio\codecs\no_audio_codec.cc:390:}
+  main\audio\codecs\no_audio_codec.cc:391:
+  main\audio\codecs\no_audio_codec.cc:392:int NoAudioCodec::Read(int16_t* dest, int samples) {
+  main\audio\codecs\no_audio_codec.cc:393:    size_t bytes_read;
+  main\audio\codecs\no_audio_codec.cc:394:    constexpr uint32_t kReadTimeoutMs = 200;
+  main\audio\codecs\no_audio_codec.cc:395:
+  main\audio\codecs\no_audio_codec.cc:396:    std::vector<int32_t> bit32_buffer(samples);
+  main\audio\audio_codec.cc:15:}
+  main\audio\audio_codec.cc:16:
+> main\audio\audio_codec.cc:17:void AudioCodec::OutputData(std::vector<int16_t>& data) {
+  main\audio\audio_codec.cc:18:    Write(data.data(), data.size());
+  main\audio\audio_codec.cc:19:}
+  main\audio\audio_codec.cc:20:
+  main\audio\audio_codec.cc:21:bool AudioCodec::InputData(std::vector<int16_t>& data) {
+  main\audio\audio_codec.cc:22:    int samples = Read(data.data(), data.size());
+  main\audio\audio_codec.cc:23:    if (samples > 0) {
+  main\audio\audio_codec.cc:24:        return true;
+  main\audio\audio_codec.cc:25:    }
+  main\audio\audio_codec.h:40:    virtual void EnableOutput(bool enable);
+  main\audio\audio_codec.h:41:
+> main\audio\audio_codec.h:42:    virtual void OutputData(std::vector<int16_t>& data);
+  main\audio\audio_codec.h:43:    virtual bool InputData(std::vector<int16_t>& data);
+  main\audio\audio_codec.h:44:    virtual void Start();
+  main\audio\audio_codec.h:45:
+  main\audio\audio_codec.h:46:    inline bool duplex() const { return duplex_; }
+  main\audio\audio_codec.h:47:    inline bool input_reference() const { return input_reference_; }
+  main\audio\audio_codec.h:48:    inline int input_sample_rate() const { return input_sample_rate_; }
+  main\audio\audio_codec.h:49:    inline int output_sample_rate() const { return output_sample_rate_; }
+  main\audio\audio_codec.h:50:    inline int input_channels() const { return input_channels_; }
+  main\audio\audio_service.cc:228:// =====================================================================
+  main\audio\audio_service.cc:229:
+> main\audio\audio_service.cc:230:bool AudioService::PlayUrl(const std::string& url) {
+> main\audio\audio_service.cc:231:    ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
+  main\audio\audio_service.cc:232:
+  main\audio\audio_service.cc:233:    std::unique_lock<std::mutex> url_lock(url_task_mutex_);
+  main\audio\audio_service.cc:234:
+  main\audio\audio_service.cc:235:    if (service_stopped_.load()) {
+  main\audio\audio_service.cc:236:        ESP_LOGW(TAG, "Audio service stopped, reject URL playback");
+  main\audio\audio_service.cc:237:        return false;
+  main\audio\audio_service.cc:238:    }
+  main\audio\audio_service.cc:239:
+  main\audio\audio_service.cc:376:    audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:377:
+> main\audio\audio_service.cc:378:    // 等解碼任務確認停在邊界，並讓已排入 AudioOutputTask 的歌曲 PCM 播完。
+  main\audio\audio_service.cc:379:    // 不清除 HTTP/MP3 decoder，也不停止 I2S，對話結束後可從同一位置續播。
+  main\audio\audio_service.cc:380:    const bool drained = audio_queue_cv_.wait_for(
+  main\audio\audio_service.cc:381:        lock,
+  main\audio\audio_service.cc:382:        std::chrono::seconds(3),
+  main\audio\audio_service.cc:383:        [this]() {
+  main\audio\audio_service.cc:384:            return service_stopped_.load() ||
+  main\audio\audio_service.cc:385:                   !url_music_active_.load() ||
+  main\audio\audio_service.cc:386:                   !url_task_active_.load() ||
+  main\audio\audio_service.cc:925:        [](void* arg) {
+  main\audio\audio_service.cc:926:            AudioService* audio_service = (AudioService*)arg;
+> main\audio\audio_service.cc:927:            audio_service->AudioOutputTask();
+  main\audio\audio_service.cc:928:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:929:        },
+  main\audio\audio_service.cc:930:        "audio_output", 2048 * 2, this, 4, &audio_output_task_handle_);
+  main\audio\audio_service.cc:931:#else
+  main\audio\audio_service.cc:932:    xTaskCreate(
+  main\audio\audio_service.cc:933:        [](void* arg) {
+  main\audio\audio_service.cc:934:            AudioService* audio_service = (AudioService*)arg;
+  main\audio\audio_service.cc:935:            audio_service->AudioInputTask();
+  main\audio\audio_service.cc:941:        [](void* arg) {
+  main\audio\audio_service.cc:942:            AudioService* audio_service = (AudioService*)arg;
+> main\audio\audio_service.cc:943:            audio_service->AudioOutputTask();
+  main\audio\audio_service.cc:944:            vTaskDelete(NULL);
+  main\audio\audio_service.cc:945:        },
+  main\audio\audio_service.cc:946:        "audio_output", 2048, this, 4, &audio_output_task_handle_);
+  main\audio\audio_service.cc:947:#endif
+  main\audio\audio_service.cc:948:
+  main\audio\audio_service.cc:949:    xTaskCreate(
+  main\audio\audio_service.cc:950:        [](void* arg) {
+  main\audio\audio_service.cc:951:            AudioService* audio_service = (AudioService*)arg;
+  main\audio\audio_service.cc:962:
+  main\audio\audio_service.cc:963:    {
+> main\audio\audio_service.cc:964:        // 與 PlayUrl 使用相同的鎖定順序
+  main\audio\audio_service.cc:965:        std::lock_guard<std::mutex> url_lock(url_task_mutex_);
+  main\audio\audio_service.cc:966:
+  main\audio\audio_service.cc:967:        service_stopped_.store(true);
+  main\audio\audio_service.cc:968:        url_playback_abort_.store(true);
+  main\audio\audio_service.cc:969:
+  main\audio\audio_service.cc:970:        // 讓尚未輸出的舊 YouTube PCM 任務失效
+  main\audio\audio_service.cc:971:        url_playback_generation_.fetch_add(1);
+  main\audio\audio_service.cc:972:
+  main\audio\audio_service.cc:984:
+  main\audio\audio_service.cc:985:            audio_encode_queue_.clear();
+> main\audio\audio_service.cc:986:            audio_decode_queue_.clear();
+  main\audio\audio_service.cc:987:            audio_playback_queue_.clear();
+  main\audio\audio_service.cc:988:            url_playback_queue_.clear();
+  main\audio\audio_service.cc:989:            url_pending_output_count_ = url_output_in_flight_ ? 1 : 0;
+  main\audio\audio_service.cc:990:            audio_testing_queue_.clear();
+  main\audio\audio_service.cc:991:
+  main\audio\audio_service.cc:992:            notify_drained = MarkPlaybackDrainedLocked();
+  main\audio\audio_service.cc:993:            audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:994:        }
+  main\audio\audio_service.cc:1144:}
+  main\audio\audio_service.cc:1145:
+> main\audio\audio_service.cc:1146:void AudioService::AudioOutputTask() {
+  main\audio\audio_service.cc:1147:    while (true) {
+  main\audio\audio_service.cc:1148:        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:1149:        audio_queue_cv_.wait(lock, [this]() {
+  main\audio\audio_service.cc:1150:            const bool voice_processing =
+  main\audio\audio_service.cc:1151:                (xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING) != 0;
+  main\audio\audio_service.cc:1152:            const bool url_output_allowed = url_playback_paused_.load() || !voice_processing;
+  main\audio\audio_service.cc:1153:            return service_stopped_.load() || !audio_playback_queue_.empty() ||
+  main\audio\audio_service.cc:1154:                   (!url_playback_queue_.empty() && url_output_allowed);
+  main\audio\audio_service.cc:1192:                callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+  main\audio\audio_service.cc:1193:            }
+> main\audio\audio_service.cc:1194:            codec_->OutputData(task.pcm);
+  main\audio\audio_service.cc:1195:            last_output_time_ = std::chrono::steady_clock::now();
+  main\audio\audio_service.cc:1196:            debug_statistics_.playback_count++;
+  main\audio\audio_service.cc:1197:        } else {
+  main\audio\audio_service.cc:1198:            ESP_LOGI(TAG, "Skip stale YouTube PCM: task=%lu current=%lu",
+  main\audio\audio_service.cc:1199:                     (unsigned long)task.url_generation,
+  main\audio\audio_service.cc:1200:                     (unsigned long)url_playback_generation_.load());
+  main\audio\audio_service.cc:1201:        }
+  main\audio\audio_service.cc:1202:
+  main\audio\audio_service.cc:1243:        audio_queue_cv_.wait(lock, [this]() {
+  main\audio\audio_service.cc:1244:            return service_stopped_.load() || !audio_encode_queue_.empty() ||
+> main\audio\audio_service.cc:1245:                   (!audio_decode_queue_.empty() &&
+  main\audio\audio_service.cc:1246:                    audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE);
+  main\audio\audio_service.cc:1247:        });
+  main\audio\audio_service.cc:1248:        if (service_stopped_.load()) {
+  main\audio\audio_service.cc:1249:            break;
+  main\audio\audio_service.cc:1250:        }
+  main\audio\audio_service.cc:1251:
+> main\audio\audio_service.cc:1252:        if (!audio_decode_queue_.empty() &&
+  main\audio\audio_service.cc:1253:            audio_playback_queue_.size() < MAX_PLAYBACK_TASKS_IN_QUEUE) {
+> main\audio\audio_service.cc:1254:            auto packet = std::move(audio_decode_queue_.front());
+> main\audio\audio_service.cc:1255:            audio_decode_queue_.pop_front();
+  main\audio\audio_service.cc:1256:            decode_in_flight_ = true;
+  main\audio\audio_service.cc:1257:            const uint32_t generation = playback_generation_;
+  main\audio\audio_service.cc:1258:            audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:1259:            lock.unlock();
+  main\audio\audio_service.cc:1260:
+  main\audio\audio_service.cc:1261:            AudioTask task;
+  main\audio\audio_service.cc:1262:            task.type = kAudioTaskTypeDecodeToPlaybackQueue;
+  main\audio\audio_service.cc:1263:            task.timestamp = packet->timestamp;
+  main\audio\audio_service.cc:1469:    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+  main\audio\audio_service.cc:1470:    const uint32_t generation = playback_generation_;
+> main\audio\audio_service.cc:1471:    if (audio_decode_queue_.size() >= MAX_DECODE_PACKETS_IN_QUEUE) {
+  main\audio\audio_service.cc:1472:        if (wait) {
+  main\audio\audio_service.cc:1473:            audio_queue_cv_.wait(lock, [this, generation]() {
+  main\audio\audio_service.cc:1474:                return service_stopped_.load() || generation != playback_generation_ ||
+> main\audio\audio_service.cc:1475:                       audio_decode_queue_.size() < MAX_DECODE_PACKETS_IN_QUEUE;
+  main\audio\audio_service.cc:1476:            });
+  main\audio\audio_service.cc:1477:        } else {
+  main\audio\audio_service.cc:1478:            return false;
+  main\audio\audio_service.cc:1479:        }
+  main\audio\audio_service.cc:1480:    }
+  main\audio\audio_service.cc:1481:    if (service_stopped_.load() || generation != playback_generation_) {
+  main\audio\audio_service.cc:1482:        return false;
+  main\audio\audio_service.cc:1483:    }
+  main\audio\audio_service.cc:1484:    playback_drained_notified_ = false;
+> main\audio\audio_service.cc:1485:    audio_decode_queue_.push_back(std::move(packet));
+  main\audio\audio_service.cc:1486:    audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:1487:    return true;
+  main\audio\audio_service.cc:1488:}
+  main\audio\audio_service.cc:1489:
+  main\audio\audio_service.cc:1490:bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wait) {
+  main\audio\audio_service.cc:1491:    if (pcm.empty() || codec_ == nullptr) {
+  main\audio\audio_service.cc:1492:        return false;
+  main\audio\audio_service.cc:1493:    }
+  main\audio\audio_service.cc:1688:        xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING);
+  main\audio\audio_service.cc:1689:        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+> main\audio\audio_service.cc:1690:        audio_decode_queue_.clear();
+> main\audio\audio_service.cc:1691:        audio_decode_queue_.swap(audio_testing_queue_);
+> main\audio\audio_service.cc:1692:        if (!audio_decode_queue_.empty()) {
+  main\audio\audio_service.cc:1693:            playback_drained_notified_ = false;
+  main\audio\audio_service.cc:1694:        }
+  main\audio\audio_service.cc:1695:        audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:1696:    }
+  main\audio\audio_service.cc:1697:}
+  main\audio\audio_service.cc:1698:
+  main\audio\audio_service.cc:1699:void AudioService::EnableDeviceAec(bool enable) {
+  main\audio\audio_service.cc:1700:    ESP_LOGI(TAG, "%s device AEC", enable ? "Enabling" : "Disabling");
+  main\audio\audio_service.cc:1760:        decoder_lock.unlock();
+  main\audio\audio_service.cc:1761:        timestamp_queue_.clear();
+> main\audio\audio_service.cc:1762:        audio_decode_queue_.clear();
+  main\audio\audio_service.cc:1763:        audio_playback_queue_.clear();
+  main\audio\audio_service.cc:1764:        // URL queue and its generation/counters are independent of the
+  main\audio\audio_service.cc:1765:        // incoming Opus decoder reset.
+  main\audio\audio_service.cc:1766:        audio_testing_queue_.clear();
+  main\audio\audio_service.cc:1767:        notify_drained = MarkPlaybackDrainedLocked();
+  main\audio\audio_service.cc:1768:        audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:1769:    }
+  main\audio\audio_service.cc:1770:    if (notify_drained && callbacks_.on_playback_drained) {
+  main\audio\audio_service.cc:1774:
+  main\audio\audio_service.cc:1775:bool AudioService::IsPlaybackDrainedLocked() const {
+> main\audio\audio_service.cc:1776:    return audio_decode_queue_.empty() &&
+  main\audio\audio_service.cc:1777:           audio_playback_queue_.empty() &&
+  main\audio\audio_service.cc:1778:           url_playback_queue_.empty() &&
+  main\audio\audio_service.cc:1779:           !decode_in_flight_ &&
+  main\audio\audio_service.cc:1780:           !output_in_flight_ &&
+  main\audio\audio_service.cc:1781:           !url_stream_active_.load();
+  main\audio\audio_service.cc:1782:}
+  main\audio\audio_service.cc:1783:
+  main\audio\audio_service.cc:1784:bool AudioService::IsPlaybackIdleForListeningLocked() const {
+  main\audio\audio_service.cc:1794:         !url_output_in_flight_);
+  main\audio\audio_service.cc:1795:
+> main\audio\audio_service.cc:1796:    return audio_decode_queue_.empty() &&
+  main\audio\audio_service.cc:1797:           audio_playback_queue_.empty() &&
+  main\audio\audio_service.cc:1798:           url_playback_queue_.empty() &&
+  main\audio\audio_service.cc:1799:           !decode_in_flight_ &&
+  main\audio\audio_service.cc:1800:           !output_in_flight_ &&
+  main\audio\audio_service.cc:1801:           url_pending_output_count_ == 0 &&
+  main\audio\audio_service.cc:1802:           url_quiescent;
+  main\audio\audio_service.cc:1803:}
+  main\audio\audio_service.cc:1804:
+  main\audio\audio_service.h:179:    bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
+  main\audio\audio_service.h:180:
+> main\audio\audio_service.h:181:    // Queue mono 16-bit PCM for the existing AudioOutputTask.
+  main\audio\audio_service.h:182:    // PCM must already use codec_->output_sample_rate(); this method does not resample.
+  main\audio\audio_service.h:183:    // When wait is true, block until queue space is available or playback is stopped/reset.
+  main\audio\audio_service.h:184:    bool PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wait = true);
+  main\audio\audio_service.h:185:    std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
+  main\audio\audio_service.h:186:    void PlaySound(const std::string_view& sound);
+  main\audio\audio_service.h:187:    bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+  main\audio\audio_service.h:188:    void ResetDecoder();
+  main\audio\audio_service.h:189:    void SetModelsList(srmodel_list_t* models_list);
+  main\audio\audio_service.h:190:
+  main\audio\audio_service.h:191:    // 在 audio_service.h 中添加
+> main\audio\audio_service.h:192:    bool PlayUrl(const std::string& url);
+  main\audio\audio_service.h:193:    // YouTube URL 音樂播放控制
+  main\audio\audio_service.h:194:    void PauseUrl();
+  main\audio\audio_service.h:195:    void ResumeUrl();
+  main\audio\audio_service.h:196:private:
+  main\audio\audio_service.h:197:    AudioCodec* codec_ = nullptr;
+  main\audio\audio_service.h:198:    AudioServiceCallbacks callbacks_;
+  main\audio\audio_service.h:199:    std::unique_ptr<AudioEngine> audio_engine_;
+  main\audio\audio_service.h:200:    std::unique_ptr<AudioDebugger> audio_debugger_;
+  main\audio\audio_service.h:231:    static constexpr size_t kAudioTestingPacketCapacity =
+  main\audio\audio_service.h:232:        AUDIO_TESTING_MAX_DURATION_MS / OPUS_FRAME_DURATION_MS;
+> main\audio\audio_service.h:233:    FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity> audio_decode_queue_;
+  main\audio\audio_service.h:234:    FixedQueue<std::unique_ptr<AudioStreamPacket>, MAX_SEND_PACKETS_IN_QUEUE> audio_send_queue_;
+  main\audio\audio_service.h:235:    FixedQueue<std::unique_ptr<AudioStreamPacket>, kAudioTestingPacketCapacity>
+  main\audio\audio_service.h:236:        audio_testing_queue_;
+  main\audio\audio_service.h:237:    FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
+  main\audio\audio_service.h:238:    FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+  main\audio\audio_service.h:239:    FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> url_playback_queue_;
+  main\audio\audio_service.h:240:    bool decode_in_flight_ = false;
+  main\audio\audio_service.h:241:    bool output_in_flight_ = false;
+  main\audio\audio_service.h:263:
+  main\audio\audio_service.h:264:    void AudioInputTask();
+> main\audio\audio_service.h:265:    void AudioOutputTask();
+  main\audio\audio_service.h:266:    void OpusCodecTask();
+  main\audio\audio_service.h:267:    void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
+  main\audio\audio_service.h:268:    bool InitializeAudioEngine();
+  main\audio\audio_service.h:269:    void SetDecodeSampleRate(int sample_rate, int frame_duration);
+  main\audio\audio_service.h:270:    void CheckAndUpdateAudioPowerState();
+  main\audio\audio_service.h:271:    bool IsPlaybackDrainedLocked() const;
+  main\audio\audio_service.h:272:    bool IsPlaybackIdleForListeningLocked() const;
+  main\audio\audio_service.h:273:    bool MarkPlaybackDrainedLocked();
+
+
