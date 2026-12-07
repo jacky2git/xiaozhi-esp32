@@ -1,0 +1,18 @@
+diff a/main/audio/audio_service.h b/main/audio/audio_service.h	(rejected hunks)
+@@ -106,6 +106,7 @@ struct AudioTask {
+     // YouTube URL 音樂專用識別
+     bool is_url_music = false;
+     uint32_t url_generation = 0;
++    uint32_t url_frame_sequence = 0;
+ };
+ 
+ struct DebugStatistics {
+@@ -251,6 +252,8 @@ private:
+ 
+     // URL 音樂任務狀態管理
+     std::atomic<uint32_t> url_playback_generation_{0};
++    // Protected by audio_queue_mutex_; independent from MQTT audio sequences.
++    uint32_t url_next_frame_sequence_ = 0;
+     std::atomic<bool> url_task_active_{false};
+     std::mutex url_task_mutex_;
+ 

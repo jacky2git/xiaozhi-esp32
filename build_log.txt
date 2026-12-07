@@ -1,0 +1,59 @@
+﻿python.exe : Your environment is not configured to handle Unicode characters.
+位於 C:\Espressif\tools\Microsoft.v6.1.1.PowerShell_profile.ps1:137 字元:5
++     & "C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe" "C:\ ...
++     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Your environmen...ode characters.:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+Recommended fix (persistent):
+ - Enable "Beta: Use Unicode UTF-8 for worldwide language support" in Windows language/region settings.
+
+If you still see issues or this warning persists, you can also try one of these workarounds:
+ - Run "chcp 65001" in the current console before running idf.py.
+ - Set PYTHONUTF8=1 before running idf.py (or set it globally).
+
+Note: "chcp 65001" must be run in each new console session unless your console/profile is configured to apply it automa
+tically.
+[0/2] Re-checking globbed directories...
+[1/11] Performing build step for 'bootloader'
+[1/1] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\bootloader && C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 C:/Users/j0981/Documents/xiaozhi-esp32/build/bootloader/bootloader.bin"
+
+Bootloader binary size 0x40a0 bytes. 0x3f60 bytes (50%) free.
+
+
+[2/11] No install step for 'bootloader'
+[3/11] Completed 'bootloader'
+[4/11] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/protocols/mqtt_protocol.cc.obj
+[5/11] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/application.cc.obj
+[6/11] Linking C static library esp-idf\main\libmain.a
+[7/11] Generating esp-idf/esp_system/ld/sections.ld
+Skipping linker script generation, section names unchanged
+
+[8/11] Linking CXX executable xiaozhi.elf
+[9/11] Generating binary image from built executable
+esptool v5.7.0
+
+Creating ESP32-S3 image...
+
+Merged 3 ELF sections.
+
+Successfully created ESP32-S3 image.
+
+Generated C:/Users/j0981/Documents/xiaozhi-esp32/build/xiaozhi.bin
+[10/11] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build && C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app C:/Users/j0981/Documents/xiaozhi-esp32/build/partition_table/partition-table.bin C:/Users/j0981/Documents/xiaozhi-esp32/build/xiaozhi.bin"
+xiaozhi.bin binary size 0x2fc9d0 bytes. Smallest app partition is 0x3f0000 bytes. 0xf3630 bytes (24%) free.
+
+Executing action: all (aliases: build)
+Running ninja in directory C:\Users\j0981\Documents\xiaozhi-esp32\build
+Executing "ninja all"...
+
+
+Project build complete. To flash, run:
+ idf.py flash
+or
+ idf.py -p PORT flash
+or
+ python -m esptool --chip esp32s3 -b 460800 --before default-reset --after hard-reset write-flash --flash-mode dio --flash-size 16MB --flash-freq 80m 0x0 build\bootloader\bootloader.bin 0x8000 build\partition_table\partition-table.bin 0xd000 build\ota_data_initial.bin 0x20000 build\xiaozhi.bin 0x800000 build\generated_assets.bin
+or from the "C:\Users\j0981\Documents\xiaozhi-esp32\build" directory
+ python -m esptool --chip esp32s3 -b 460800 --before default-reset --after hard-reset write-flash "@flash_args"

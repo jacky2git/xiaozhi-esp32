@@ -1,4 +1,4 @@
-#include "mqtt_protocol.h"
+﻿#include "mqtt_protocol.h"
 #include "application.h"
 #include "board.h"
 #include "settings.h"
@@ -135,6 +135,11 @@ bool MqttProtocol::StartMqttClient(bool report_error) {
             return;
         }
 
+        ESP_LOGI(TAG,
+             "MQTT_JSON_RX type=%s payload_len=%u",
+             type->valuestring,
+            (unsigned)payload.size());
+
         if (strcmp(type->valuestring, "hello") == 0) {
             ParseServerHello(root);
         } else if (strcmp(type->valuestring, "goodbye") == 0) {
@@ -231,6 +236,12 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
         udp = udp_;
         nonce = aes_nonce_;
         sequence = htonl(++local_sequence_);
+        ++tx_audio_packets_;
+        if (tx_audio_packets_ == 1 || (tx_audio_packets_ % 50) == 0) {
+            ESP_LOGI(TAG, "MQTT_AUDIO_TX packet_count=%lu sequence=%lu",
+                     (unsigned long)tx_audio_packets_,
+                     (unsigned long)ntohl(sequence));
+        }
     }
 
     const uint16_t payload_len = htons(static_cast<uint16_t>(packet->payload.size()));
@@ -251,7 +262,17 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
     }
 
     // Send without holding channel_mutex_ (see above).
-    return udp->Send(encrypted) > 0;
+    const int send_result = udp->Send(encrypted);
+    if (send_result <= 0) {
+        ESP_LOGW(TAG, "MQTT_AUDIO_TX_RESULT status=fail result=%d sequence=%lu bytes=%zu",
+                 send_result, (unsigned long)ntohl(sequence), encrypted.size());
+        return false;
+    }
+    if ((ntohl(sequence) == 1) || ((ntohl(sequence) % 50) == 0)) {
+        ESP_LOGI(TAG, "MQTT_AUDIO_TX_RESULT status=ok sequence=%lu bytes=%d",
+                 (unsigned long)ntohl(sequence), send_result);
+    }
+    return true;
 }
 
 void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
@@ -384,13 +405,21 @@ bool MqttProtocol::OpenAudioChannel() {
         {
             std::lock_guard<std::mutex> lock(channel_mutex_);
             if (sequence <= remote_sequence_) {
-                ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
-                         remote_sequence_);
+                ++rx_sequence_duplicates_;
+                ESP_LOGW(TAG,
+                         "MQTT_AUDIO_RX_DUP sequence=%lu last=%lu duplicates=%lu",
+                         (unsigned long)sequence, (unsigned long)remote_sequence_,
+                         (unsigned long)rx_sequence_duplicates_);
                 return;
             }
             if (sequence != remote_sequence_ + 1) {
-                ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu",
-                         sequence, remote_sequence_ + 1);
+                ++rx_sequence_gaps_;
+                ESP_LOGW(TAG,
+                         "MQTT_AUDIO_RX_GAP sequence=%lu expected=%lu delta=%lu gaps=%lu rx_packets=%lu",
+                         (unsigned long)sequence, (unsigned long)(remote_sequence_ + 1),
+                         (unsigned long)(sequence - remote_sequence_ - 1),
+                         (unsigned long)rx_sequence_gaps_,
+                         (unsigned long)rx_audio_packets_);
             }
         }
 
@@ -413,6 +442,13 @@ bool MqttProtocol::OpenAudioChannel() {
                 return;
             }
             remote_sequence_ = sequence;
+            ++rx_audio_packets_;
+            if (rx_audio_packets_ == 1 || (rx_audio_packets_ % 50) == 0) {
+                ESP_LOGI(TAG,
+                         "MQTT_AUDIO_RX packet_count=%lu sequence=%lu timestamp=%lu",
+                         (unsigned long)rx_audio_packets_, (unsigned long)sequence,
+                         (unsigned long)timestamp);
+            }
         }
         last_incoming_time_ = std::chrono::steady_clock::now();
         if (on_incoming_audio_ != nullptr) {
@@ -604,6 +640,10 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
         aes_nonce_ = std::move(aes_nonce);
         local_sequence_ = 0;
         remote_sequence_ = 0;
+        tx_audio_packets_ = 0;
+        rx_audio_packets_ = 0;
+        rx_sequence_gaps_ = 0;
+        rx_sequence_duplicates_ = 0;
     }
     hello_valid_ = true;
 }

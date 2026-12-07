@@ -1,0 +1,256 @@
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index 3b51189..2fc46d6 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -859,9 +859,23 @@ if (!default_decoders_registered) {
+     audio_engine_ = std::make_unique<LiteAudioEngine>();
+ #endif
+     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
++        mic_diag_.afe_output_frames.fetch_add(1, std::memory_order_relaxed);
+         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+     });
+-           audio_engine_->OnVadStateChange([this](bool speaking) {
++    audio_engine_->OnVadStateChange([this](bool speaking) {
++        const uint32_t vad_event =
++            mic_diag_.vad_speaking_events.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (speaking) {
++            mic_diag_.vad_true_events.fetch_add(1, std::memory_order_relaxed);
++        } else {
++            mic_diag_.vad_false_events.fetch_add(1, std::memory_order_relaxed);
++        }
++        // Log only VAD state transitions (not every microphone frame).
++        ESP_LOGI(TAG, "MIC_PIPE_VAD speaking=%s event=%lu capture=%lu afe_out=%lu opus=%lu",
++                 speaking ? "true" : "false", (unsigned long)vad_event,
++                 (unsigned long)mic_diag_.capture_frames.load(std::memory_order_relaxed),
++                 (unsigned long)mic_diag_.afe_output_frames.load(std::memory_order_relaxed),
++                 (unsigned long)mic_diag_.opus_encoded_frames.load(std::memory_order_relaxed));
+         // Microphone/VAD is an independent uplink pipeline. URL playback state
+         // must never suppress microphone speech detection.
+         voice_detected_ = speaking;
+@@ -1099,9 +1113,31 @@ void AudioService::AudioInputTask() {
+             int samples = 160;
+             std::vector<int16_t> data;
+             if (ReadAudioData(data, 16000, samples)) {
++                mic_diag_.capture_frames.fetch_add(1, std::memory_order_relaxed);
+                 audio_engine_->Feed(std::move(data));
++
++                // Low-rate diagnostic snapshot; no per-frame logging in the audio hot path.
++                const int64_t now_us = esp_timer_get_time();
++                int64_t last_us = mic_diag_.last_report_us.load(std::memory_order_relaxed);
++                if (now_us - last_us >= 5000000 &&
++                    mic_diag_.last_report_us.compare_exchange_strong(
++                        last_us, now_us, std::memory_order_relaxed)) {
++                    ESP_LOGI(TAG,
++                             "MIC_PIPE bits=0x%lx capture=%lu read_fail=%lu afe_out=%lu vad_events=%lu vad_true=%lu vad_false=%lu opus=%lu enc_drop=%lu send_drop=%lu",
++                             (unsigned long)xEventGroupGetBits(event_group_),
++                             (unsigned long)mic_diag_.capture_frames.load(),
++                             (unsigned long)mic_diag_.capture_read_failures.load(),
++                             (unsigned long)mic_diag_.afe_output_frames.load(),
++                             (unsigned long)mic_diag_.vad_speaking_events.load(),
++                             (unsigned long)mic_diag_.vad_true_events.load(),
++                             (unsigned long)mic_diag_.vad_false_events.load(),
++                             (unsigned long)mic_diag_.opus_encoded_frames.load(),
++                             (unsigned long)mic_diag_.encode_queue_drops.load(),
++                             (unsigned long)mic_diag_.send_queue_drops.load());
++                }
+                 continue;
+             }
++            mic_diag_.capture_read_failures.fetch_add(1, std::memory_order_relaxed);
+         }
+ 
+         vTaskDelay(pdMS_TO_TICKS(10));
+@@ -1312,6 +1348,7 @@ void AudioService::OpusCodecTask() {
+                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                 audio_send_queue_.pop_front();
++                                mic_diag_.send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+                             }
+                             audio_send_queue_.push_back(std::move(packet));
+                         }
+@@ -1329,6 +1366,9 @@ void AudioService::OpusCodecTask() {
+                         }
+                     }
+                     debug_statistics_.encode_count++;
++                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
++                        mic_diag_.opus_encoded_frames.fetch_add(1, std::memory_order_relaxed);
++                    }
+                 } else {
+                     ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
+                 }
+@@ -1404,6 +1444,9 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+             audio_encode_queue_.pop_front();
+             dropped_total = ++debug_statistics_.encode_drop_count;
++            if (type == kAudioTaskTypeEncodeToSendQueue) {
++                mic_diag_.encode_queue_drops.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         audio_encode_queue_.push_back(std::move(task));
+         audio_queue_cv_.notify_all();
+@@ -1610,12 +1653,16 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+         }
+         audio_engine_->EnableVoiceProcessing(true);
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++        ESP_LOGI(TAG, "MIC_PIPE processor_event=ON bits=0x%lx",
++                 (unsigned long)xEventGroupGetBits(event_group_));
+         audio_queue_cv_.notify_all();
+     } else {
+         if (audio_engine_initialized_) {
+             audio_engine_->EnableVoiceProcessing(false);
+         }
+         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++        ESP_LOGI(TAG, "MIC_PIPE processor_event=OFF bits=0x%lx",
++                 (unsigned long)xEventGroupGetBits(event_group_));
+         audio_queue_cv_.notify_all();
+     }
+ }
+diff --git a/main/audio/audio_service.h b/main/audio/audio_service.h
+index 3a224d1..d620c01 100644
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -117,6 +117,20 @@ struct DebugStatistics {
+     uint32_t encode_drop_count = 0;
+ };
+ 
++// Diagnostic counters for separating microphone capture, AFE output and Opus uplink.
++struct MicPipelineDiagnostics {
++    std::atomic<uint32_t> capture_frames{0};
++    std::atomic<uint32_t> capture_read_failures{0};
++    std::atomic<uint32_t> afe_output_frames{0};
++    std::atomic<uint32_t> vad_speaking_events{0};
++    std::atomic<uint32_t> vad_true_events{0};
++    std::atomic<uint32_t> vad_false_events{0};
++    std::atomic<uint32_t> opus_encoded_frames{0};
++    std::atomic<uint32_t> encode_queue_drops{0};
++    std::atomic<uint32_t> send_queue_drops{0};
++    std::atomic<int64_t> last_report_us{0};
++};
++
+ class AudioService {
+ public:
+     AudioService();
+@@ -195,6 +209,7 @@ private:
+     int decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
+     int decoder_frame_size_ = 0;
+     DebugStatistics debug_statistics_;
++    MicPipelineDiagnostics mic_diag_;
+     int64_t last_encode_drop_log_time_ = 0;
+     srmodel_list_t* models_list_ = nullptr;
+ 
+diff --git a/main/protocols/mqtt_protocol.cc b/main/protocols/mqtt_protocol.cc
+index 3934b23..cc1181d 100644
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -231,6 +231,12 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+         udp = udp_;
+         nonce = aes_nonce_;
+         sequence = htonl(++local_sequence_);
++        ++tx_audio_packets_;
++        if (tx_audio_packets_ == 1 || (tx_audio_packets_ % 50) == 0) {
++            ESP_LOGI(TAG, "MQTT_AUDIO_TX packet_count=%lu sequence=%lu",
++                     (unsigned long)tx_audio_packets_,
++                     (unsigned long)ntohl(sequence));
++        }
+     }
+ 
+     const uint16_t payload_len = htons(static_cast<uint16_t>(packet->payload.size()));
+@@ -251,7 +257,28 @@ bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+     }
+ 
+     // Send without holding channel_mutex_ (see above).
+-    return udp->Send(encrypted) > 0;
++    const int send_result = udp->Send(encrypted);
++    if (send_result > 0) {
++        uint32_t sent_ok = 0;
++        {
++            std::lock_guard<std::mutex> lock(channel_mutex_);
++            sent_ok = ++tx_audio_send_ok_;
++        }
++        if (sent_ok == 1 || (sent_ok % 50) == 0) {
++            ESP_LOGI(TAG, "MQTT_AUDIO_TX_RESULT status=ok sent_ok=%lu bytes=%d",
++                     (unsigned long)sent_ok, send_result);
++        }
++        return true;
++    }
++
++    uint32_t sent_fail = 0;
++    {
++        std::lock_guard<std::mutex> lock(channel_mutex_);
++        sent_fail = ++tx_audio_send_fail_;
++    }
++    ESP_LOGW(TAG, "MQTT_AUDIO_TX_RESULT status=fail fail_count=%lu result=%d sequence=%lu",
++             (unsigned long)sent_fail, send_result, (unsigned long)ntohl(sequence));
++    return false;
+ }
+ 
+ void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
+@@ -384,13 +411,21 @@ bool MqttProtocol::OpenAudioChannel() {
+         {
+             std::lock_guard<std::mutex> lock(channel_mutex_);
+             if (sequence <= remote_sequence_) {
+-                ESP_LOGW(TAG, "Received duplicate/old audio sequence: %lu, last: %lu", sequence,
+-                         remote_sequence_);
++                ++rx_sequence_duplicates_;
++                ESP_LOGW(TAG,
++                         "MQTT_AUDIO_RX_DUP sequence=%lu last=%lu duplicates=%lu",
++                         (unsigned long)sequence, (unsigned long)remote_sequence_,
++                         (unsigned long)rx_sequence_duplicates_);
+                 return;
+             }
+             if (sequence != remote_sequence_ + 1) {
+-                ESP_LOGW(TAG, "Received audio packet with wrong sequence: %lu, expected: %lu",
+-                         sequence, remote_sequence_ + 1);
++                ++rx_sequence_gaps_;
++                ESP_LOGW(TAG,
++                         "MQTT_AUDIO_RX_GAP sequence=%lu expected=%lu delta=%lu gaps=%lu rx_packets=%lu",
++                         (unsigned long)sequence, (unsigned long)(remote_sequence_ + 1),
++                         (unsigned long)(sequence - remote_sequence_ - 1),
++                         (unsigned long)rx_sequence_gaps_,
++                         (unsigned long)rx_audio_packets_);
+             }
+         }
+ 
+@@ -413,6 +448,13 @@ bool MqttProtocol::OpenAudioChannel() {
+                 return;
+             }
+             remote_sequence_ = sequence;
++            ++rx_audio_packets_;
++            if (rx_audio_packets_ == 1 || (rx_audio_packets_ % 50) == 0) {
++                ESP_LOGI(TAG,
++                         "MQTT_AUDIO_RX packet_count=%lu sequence=%lu timestamp=%lu",
++                         (unsigned long)rx_audio_packets_, (unsigned long)sequence,
++                         (unsigned long)timestamp);
++            }
+         }
+         last_incoming_time_ = std::chrono::steady_clock::now();
+         if (on_incoming_audio_ != nullptr) {
+@@ -604,6 +646,12 @@ void MqttProtocol::ParseServerHello(const cJSON* root) {
+         aes_nonce_ = std::move(aes_nonce);
+         local_sequence_ = 0;
+         remote_sequence_ = 0;
++        tx_audio_packets_ = 0;
++        tx_audio_send_ok_ = 0;
++        tx_audio_send_fail_ = 0;
++        rx_audio_packets_ = 0;
++        rx_sequence_gaps_ = 0;
++        rx_sequence_duplicates_ = 0;
+     }
+     hello_valid_ = true;
+ }
+diff --git a/main/protocols/mqtt_protocol.h b/main/protocols/mqtt_protocol.h
+index 6f59333..1a83ce7 100644
+--- a/main/protocols/mqtt_protocol.h
++++ b/main/protocols/mqtt_protocol.h
+@@ -57,6 +57,12 @@ private:
+     int udp_port_;
+     uint32_t local_sequence_;
+     uint32_t remote_sequence_;
++    uint32_t tx_audio_packets_ = 0;  // packets handed to UDP send (attempts)
++    uint32_t tx_audio_send_ok_ = 0;
++    uint32_t tx_audio_send_fail_ = 0;
++    uint32_t rx_audio_packets_ = 0;
++    uint32_t rx_sequence_gaps_ = 0;
++    uint32_t rx_sequence_duplicates_ = 0;
+     esp_timer_handle_t reconnect_timer_;
+ 
+     struct ProbeChannel {

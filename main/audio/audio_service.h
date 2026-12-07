@@ -86,6 +86,9 @@ struct AudioServiceCallbacks {
     std::function<void(void)> on_audio_testing_queue_full;
     // Fired when the decode/playback queues and their in-flight work are drained.
     std::function<void(void)> on_playback_drained;
+    // Fired after each speaker output completes so deferred listening can
+    // re-check its own idle condition (which may allow a paused URL stream).
+    std::function<void(void)> on_playback_activity_changed;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
 };
 
@@ -106,6 +109,7 @@ struct AudioTask {
     // YouTube URL 音樂專用識別
     bool is_url_music = false;
     uint32_t url_generation = 0;
+    uint32_t url_frame_sequence = 0;
 };
 
 struct DebugStatistics {
@@ -114,6 +118,19 @@ struct DebugStatistics {
     uint32_t encode_count = 0;
     uint32_t playback_count = 0;
     uint32_t encode_drop_count = 0;
+};
+
+// Diagnostic counters for separating microphone capture, AFE output and Opus uplink.
+struct MicPipelineDiagnostics {
+    std::atomic<uint32_t> capture_frames{0};
+    std::atomic<uint32_t> capture_read_failures{0};
+    std::atomic<uint32_t> afe_output_frames{0};
+    std::atomic<uint32_t> vad_speaking_events{0};
+    std::atomic<bool> vad_last_state{false};
+    std::atomic<uint32_t> opus_encoded_frames{0};
+    std::atomic<uint32_t> encode_queue_drops{0};
+    std::atomic<uint32_t> send_queue_drops{0};
+    std::atomic<int64_t> last_report_us{0};
 };
 
 class AudioService {
@@ -131,6 +148,9 @@ public:
     bool IsVoiceDetected() const { return voice_detected_; }
     bool IsIdle();
     bool IsPlaybackIdle();
+    // True when speaker playback is quiet enough to restart microphone
+    // processing. A URL stream may remain alive only if it is fully paused.
+    bool IsPlaybackIdleForListening();
 
     // 查詢 YouTube URL 音樂是否仍在播放
     bool IsUrlMusicActive() const {
@@ -143,6 +163,10 @@ public:
         return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
     }
     bool IsAfeWakeWord();
+    // True only when the codec supplies a playback-reference channel for AEC.
+    // Without this reference, wake-word detection during speaker playback can
+    // mistake the device's own TTS audio for a new wake word.
+    bool HasAecReference() const;
 
     void EnableWakeWordDetection(bool enable);
     void ReleaseWakeWordResources();
@@ -166,6 +190,9 @@ public:
 
     // 在 audio_service.h 中添加
     bool PlayUrl(const std::string& url);
+    // YouTube URL 音樂播放控制
+    void PauseUrl();
+    void ResumeUrl();
 private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;
@@ -187,6 +214,7 @@ private:
     int decoder_duration_ms_ = OPUS_FRAME_DURATION_MS;
     int decoder_frame_size_ = 0;
     DebugStatistics debug_statistics_;
+    MicPipelineDiagnostics mic_diag_;
     int64_t last_encode_drop_log_time_ = 0;
     srmodel_list_t* models_list_ = nullptr;
 
@@ -208,8 +236,12 @@ private:
         audio_testing_queue_;
     FixedQueue<AudioTask, MAX_ENCODE_TASKS_IN_QUEUE> audio_encode_queue_;
     FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> audio_playback_queue_;
+    FixedQueue<AudioTask, MAX_PLAYBACK_TASKS_IN_QUEUE> url_playback_queue_;
     bool decode_in_flight_ = false;
     bool output_in_flight_ = false;
+    bool url_output_in_flight_ = false;  // 由 audio_queue_mutex_ 保護
+    bool url_decoder_paused_ = false;    // 解碼任務已停在可恢復的邊界
+    size_t url_pending_output_count_ = 0; // URL PCM：佇列中 + 正在輸出
     bool playback_drained_notified_ = true;
     uint32_t playback_generation_ = 0;
     // For server AEC
@@ -237,19 +269,23 @@ private:
     void SetDecodeSampleRate(int sample_rate, int frame_duration);
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
+    bool IsPlaybackIdleForListeningLocked() const;
     bool MarkPlaybackDrainedLocked();
     void UrlDecodeTask(std::string url);
+    bool WaitForUrlResume();
     std::atomic<bool> url_playback_abort_{false};
 
     // URL 音樂任務狀態管理
     std::atomic<uint32_t> url_playback_generation_{0};
+    // Protected by audio_queue_mutex_; independent from MQTT audio sequences.
+    uint32_t url_next_frame_sequence_ = 0;
     std::atomic<bool> url_task_active_{false};
     std::mutex url_task_mutex_;
 
     // YouTube URL 音訊生命週期
     std::atomic<bool> url_stream_active_{false};
     std::atomic<bool> url_music_active_{false};
-
+    std::atomic<bool> url_playback_paused_{false};
  
 
 };

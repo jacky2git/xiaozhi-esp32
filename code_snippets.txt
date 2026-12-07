@@ -1,0 +1,797 @@
+﻿=== 1. main\application.cc (第 251~315 行) ===
+            // Deferred listening start (auto mode): the playback queue has
+            // drained, so it is now safe to enable voice processing.
+            if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
+                audio_service_.IsPlaybackIdleForListening()) {
+                pending_listening_start_ = false;
+                StartListeningAudio();
+            }
+        }
+
+        if (bits & MAIN_EVENT_TOGGLE_CHAT) {
+            HandleToggleChatEvent();
+        }
+
+        if (bits & MAIN_EVENT_START_LISTENING) {
+            HandleStartListeningEvent();
+        }
+
+        if (bits & MAIN_EVENT_STOP_LISTENING) {
+            HandleStopListeningEvent();
+        }
+
+        if ((bits & MAIN_EVENT_PROTOCOL_PENDING) && protocol_) {
+            protocol_->ProcessPending();
+        }
+
+        if (bits & MAIN_EVENT_SEND_AUDIO) {
+            while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
+                    // Drop the remaining packets. Leaving them in the queue would
+                    // stall the Opus codec task (it waits for queue space), which in
+                    // turn deadlocks the whole audio input pipeline, as no new
+                    // MAIN_EVENT_SEND_AUDIO event would ever be triggered again.
+                    while (audio_service_.PopPacketFromSendQueue())
+                        ;
+                    break;
+                }
+            }
+        }
+
+        if (bits & MAIN_EVENT_WAKE_WORD_DETECTED) {
+            HandleWakeWordDetectedEvent();
+        }
+
+        if (bits & MAIN_EVENT_VAD_CHANGE) {
+            if (GetDeviceState() == kDeviceStateListening) {
+                auto led = Board::GetInstance().GetLed();
+                led->OnStateChanged();
+            }
+        }
+
+        if (bits & MAIN_EVENT_SCHEDULE) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            auto tasks = std::move(main_tasks_);
+            lock.unlock();
+            for (auto& task : tasks) {
+                task();
+            }
+        }
+
+        if (bits & MAIN_EVENT_CLOCK_TICK) {
+            clock_ticks_++;
+            auto display = Board::GetInstance().GetDisplay();
+            display->UpdateStatusBar();
+
+            // Print debug info every 10 seconds
+
+=== 2. main\application.cc (第 636~760 行) ===
+
+        Schedule([this]() {
+            auto display = Board::GetInstance().GetDisplay();
+            display->SetChatMessage("system", "");
+            SetDeviceState(kDeviceStateIdle);
+        });
+    });
+
+    protocol_->OnIncomingJson([this, display](const cJSON* root) {
+        // Parse JSON data
+        auto type = cJSON_GetObjectItem(root, "type");
+        if (!cJSON_IsString(type)) {
+            ESP_LOGW(TAG, "Incoming JSON message has no type");
+            return;
+        }
+        if (strcmp(type->valuestring, "notify") == 0) {
+            auto audio_url = cJSON_GetObjectItem(root, "audio_url");
+            if (!cJSON_IsString(audio_url) || audio_url->valuestring[0] == '\0') {
+                ESP_LOGW(TAG, "Notify message requires audio_url");
+                return;
+            }
+
+            std::vector<NotifySubtitle> subtitles;
+            auto subtitles_json = cJSON_GetObjectItem(root, "subtitles");
+            if (subtitles_json != nullptr && !cJSON_IsArray(subtitles_json)) {
+                ESP_LOGW(TAG, "Notify subtitles must be an array");
+                return;
+            }
+            if (cJSON_IsArray(subtitles_json)) {
+                cJSON* item = nullptr;
+                cJSON_ArrayForEach (item, subtitles_json) {
+                    auto start_ms = cJSON_GetObjectItem(item, "start_ms");
+                    auto text = cJSON_GetObjectItem(item, "text");
+                    if (!cJSON_IsNumber(start_ms) || start_ms->valuedouble < 0 ||
+                        start_ms->valuedouble > std::numeric_limits<uint32_t>::max() ||
+                        !cJSON_IsString(text)) {
+                        ESP_LOGW(TAG, "Ignoring invalid notify subtitle");
+                        continue;
+                    }
+                    subtitles.push_back({.start_ms = static_cast<uint32_t>(start_ms->valuedouble),
+                                         .text = text->valuestring});
+                }
+            }
+
+            Schedule([this, url = std::string(audio_url->valuestring),
+                      subtitles = std::move(subtitles)]() mutable {
+                StartNotification(std::move(url), std::move(subtitles));
+            });
+        } else if (strcmp(type->valuestring, "tts") == 0) {
+            auto state = cJSON_GetObjectItem(root, "state");
+            if (!cJSON_IsString(state)) {
+                return;
+            }
+            if (strcmp(state->valuestring, "start") == 0) {
+                Schedule([this]() {
+                    aborted_ = false;
+                    SetDeviceState(kDeviceStateSpeaking);
+                });
+            } else if (strcmp(state->valuestring, "stop") == 0) {
+                Schedule([this]() {
+
+                    // YouTube ?剜蝣箄?隤撌脩?蝯?
+                    if (youtube_play_reply_pending_.exchange(false)) {
+
+                        ESP_LOGI(TAG,
+                            "YouTube play reply finished, closing conversation");
+
+                        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+
+                            // ?? MQTT ?唾???
+                            // OnAudioChannelClosed ????祉? Idle ??WiFi ??
+                            protocol_->CloseAudioChannel();
+
+                        } else {
+
+                            // ??撌脩???嚗?亙??啣?璈?
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+
+                        return;
+                    }
+
+                    // 銝?砍?閰梁雁???祈???
+                    if (GetDeviceState() == kDeviceStateSpeaking) {
+
+                        if (listening_mode_ == kListeningModeManualStop) {
+                            SetDeviceState(kDeviceStateIdle);
+                        } else {
+                            SetDeviceState(kDeviceStateListening);
+                        }
+                    }
+                });
+            } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                auto text = cJSON_GetObjectItem(root, "text");
+                if (cJSON_IsString(text)) {
+                    std::vector<TextGlyph> glyphs;
+                    uint8_t bpp = 0;
+                    if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+                        glyphs.clear();
+                    }
+                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    Schedule([display, message = std::string(text->valuestring),
+                              glyphs = std::move(glyphs), bpp]() {
+                        display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage("assistant", message.c_str());
+                    });
+                }
+            }
+        } else if (strcmp(type->valuestring, "stt") == 0) {
+            auto text = cJSON_GetObjectItem(root, "text");
+            if (cJSON_IsString(text)) {
+                std::vector<TextGlyph> glyphs;
+                uint8_t bpp = 0;
+                if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+                    glyphs.clear();
+                }
+                ESP_LOGI(TAG, ">> %s", text->valuestring);
+                Schedule([display, message = std::string(text->valuestring),
+                          glyphs = std::move(glyphs), bpp]() {
+                    display->AddTextGlyphs(glyphs, bpp);
+                    display->SetChatMessage("user", message.c_str());
+                });
+            }
+        } else if (strcmp(type->valuestring, "llm") == 0) {
+            auto emotion = cJSON_GetObjectItem(root, "emotion");
+
+=== 3. main\application.cc (第 961~1035 行) ===
+        SetListeningMode(kListeningModeManualStop);
+    } else if (state == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+        SetListeningMode(kListeningModeManualStop);
+    }
+}
+
+void Application::HandleStopListeningEvent() {
+    auto state = GetDeviceState();
+
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+    } else if (state == kDeviceStateAudioTesting) {
+        audio_service_.EnableAudioTesting(false);
+        SetDeviceState(kDeviceStateWifiConfiguring);
+        return;
+    } else if (state == kDeviceStateListening) {
+        if (protocol_) {
+            protocol_->SendStopListening();
+        }
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::HandleWakeWordDetectedEvent() {
+    if (!protocol_) {
+        return;
+    }
+
+    auto state = GetDeviceState();
+    auto wake_word = audio_service_.GetLastWakeWord();
+    ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
+
+     // ?????怠? YouTube嚗?閰?TTS 雿輻?函?雿?嚗??◤?怠??璅雿?
+    if (audio_service_.IsUrlMusicActive()) {
+        audio_service_.PauseUrl();
+    }
+
+    if (state == kDeviceStateIdle) {
+        BeginWakeWordInvoke(wake_word);
+    } else if (state == kDeviceStateNotifying) {
+        StopNotification();
+        BeginWakeWordInvoke(wake_word);
+    } else if (state == kDeviceStateSpeaking || state == kDeviceStateListening) {
+        AbortSpeaking(kAbortReasonWakeWordDetected);
+        // Clear send queue to avoid sending residues to server
+        while (audio_service_.PopPacketFromSendQueue())
+            ;
+
+        if (state == kDeviceStateListening) {
+            protocol_->SendStartListening(GetDefaultListeningMode());
+            audio_service_.ResetDecoder();
+            audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+            // Re-enable wake word detection as it was stopped by the detection itself
+            audio_service_.EnableWakeWordDetection(true);
+        } else {
+            // Play popup sound and start listening again
+            play_popup_on_listening_ = true;
+            SetListeningMode(GetDefaultListeningMode());
+        }
+    } else if (state == kDeviceStateActivating) {
+        // Restart the activation check if the wake word is detected during activation
+        SetDeviceState(kDeviceStateIdle);
+    }
+}
+
+void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+    // Must run in the main task with the device in idle state
+    audio_service_.EncodeWakeWord();
+
+    // Always pass through the connecting state, even if the audio channel is
+    // already opened. ContinueWakeWordInvoke() rejects any other state, so
+    // skipping this transition would silently drop the wake word invocation.
+    if (!SetDeviceState(kDeviceStateConnecting)) {
+        // Wake word detection was stopped by the detection itself; restore it
+
+=== 4. main\application.cc (第 1056~1095 行) ===
+
+    // Switch to performance mode before connecting to reduce latency
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+
+    if (!protocol_->IsAudioChannelOpened()) {
+        if (!protocol_->OpenAudioChannel()) {
+            // Return to idle so the device is not stuck in the connecting
+            // state (not every failure path reports a network error), and
+            // wake word detection is re-enabled by the idle state handler.
+            SetDeviceState(kDeviceStateIdle);
+            return;
+        }
+    }
+
+    ESP_LOGI(TAG, "Wake word detected: %s", wake_word.c_str());
+#if CONFIG_SEND_WAKE_WORD_DATA
+    // Encode and send the wake word data to the server
+    while (auto packet = audio_service_.PopWakeWordPacket()) {
+        protocol_->SendAudio(std::move(packet));
+    }
+    // Set the chat state to wake word detected
+    protocol_->SendWakeWordDetected(wake_word);
+    SetListeningMode(GetDefaultListeningMode());
+#else
+    // Set flag to play popup sound after state changes to listening
+    // (PlaySound here would be cleared by ResetDecoder in EnableVoiceProcessing)
+    play_popup_on_listening_ = true;
+    SetListeningMode(GetDefaultListeningMode());
+#endif
+}
+
+void Application::HandleStateChangedEvent() {
+    DeviceState new_state = state_machine_.GetState();
+    clock_ticks_ = 0;
+    // Any state change invalidates a pending deferred listening start;
+    // the Listening case below re-arms it when needed.
+    pending_listening_start_ = false;
+
+    auto& board = Board::GetInstance();
+
+=== 5. main\application.cc (第 1116~1180 行) ===
+            break;
+        case kDeviceStateConnecting:
+            display->SetStatus(Lang::Strings::CONNECTING);
+            display->SetEmotion("neutral");
+            display->SetChatMessage("system", "");
+            break;
+        case kDeviceStateListening:{
+            display->SetStatus(Lang::Strings::LISTENING);
+            display->SetEmotion("neutral");
+
+            // Non-realtime modes disable voice processing while speaking, so
+            // they must explicitly re-enter StartListeningAudio() even if the
+            // AudioService event bit is stale and still reports RUNNING.
+            const bool processor_running = audio_service_.IsAudioProcessorRunning();
+            ESP_LOGI(TAG, "MIC_PIPE listening_entry mode=%d processor_running=%d",
+                     static_cast<int>(listening_mode_), processor_running ? 1 : 0);
+            if (play_popup_on_listening_ ||
+                listening_mode_ != kListeningModeRealtime ||
+                !processor_running) {
+                // For auto mode, wait for the playback queue to drain before enabling
+                // voice processing. This prevents audio truncation when STOP arrives
+                // late due to network jitter. Instead of blocking the main loop here,
+                // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
+                if (listening_mode_ == kListeningModeAutoStop &&
+                    !audio_service_.IsPlaybackIdleForListening()) {
+                    pending_listening_start_ = true;
+                } else {
+                    StartListeningAudio();
+                }
+            } else {
+                ConfigureWakeWordForListening();
+            }
+            break;
+        }
+        case kDeviceStateSpeaking: {
+            display->SetStatus(Lang::Strings::SPEAKING);
+
+            if (listening_mode_ != kListeningModeRealtime) {
+                audio_service_.EnableVoiceProcessing(false);
+            }
+
+            // Wake-word barge-in during speaker playback is safe only when the
+            // codec provides a playback-reference channel for AEC. The
+            // CompactWifiBoardLCD uses NoAudioCodecSimplex without that channel;
+            // its microphone hears the assistant's own TTS and can trigger a
+            // false second wake-word event, aborting the reply.
+            const bool wake_word_barge_in = audio_service_.IsAfeWakeWord() &&
+                                            audio_service_.HasAecReference();
+            if (audio_service_.IsAfeWakeWord() && !audio_service_.HasAecReference()) {
+                ESP_LOGW(TAG, "Wake-word barge-in disabled during speaker playback: no AEC reference channel");
+            }
+            audio_service_.EnableWakeWordDetection(wake_word_barge_in);
+            audio_service_.ResetDecoder();
+            break;
+        }
+        case kDeviceStateNotifying:
+            display->SetStatus(Lang::Strings::SPEAKING);
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord() &&
+                                                   audio_service_.HasAecReference());
+            break;
+        case kDeviceStateWifiConfiguring:
+            audio_service_.EnableVoiceProcessing(false);
+            audio_service_.EnableWakeWordDetection(false);
+            break;
+
+=== 6. main\protocols\protocol.cc (第 66~130 行) ===
+    }
+}
+
+void Protocol::SetError(const std::string& message, const std::string& detail) {
+    if (detail.empty()) {
+        SetError(message);
+        return;
+    }
+    SetError(message + "\n" + detail);
+}
+
+void Protocol::SendAbortSpeaking(AbortReason reason) {
+    std::string message = "{\"session_id\":\"" + session_id_ + "\",\"type\":\"abort\"";
+    if (reason == kAbortReasonWakeWordDetected) {
+        message += ",\"reason\":\"wake_word_detected\"";
+    }
+    message += "}";
+    SendText(message);
+}
+
+void Protocol::SendWakeWordDetected(const std::string& wake_word) {
+    std::string json = "{\"session_id\":\"" + session_id_ +
+                       "\",\"type\":\"listen\",\"state\":\"detect\",\"text\":\"" + wake_word +
+                       "\"}";
+    SendText(json);
+}
+
+void Protocol::SendStartListening(ListeningMode mode) {
+    std::string message = "{\"session_id\":\"" + session_id_ + "\"";
+    message += ",\"type\":\"listen\",\"state\":\"start\"";
+    if (mode == kListeningModeRealtime) {
+        message += ",\"mode\":\"realtime\"";
+    } else if (mode == kListeningModeAutoStop) {
+        message += ",\"mode\":\"auto\"";
+    } else {
+        message += ",\"mode\":\"manual\"";
+    }
+    message += "}";
+    SendText(message);
+}
+
+void Protocol::SendStopListening() {
+    std::string message =
+        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"listen\",\"state\":\"stop\"}";
+    SendText(message);
+}
+
+void Protocol::SendMcpMessage(const std::string& payload) {
+    std::string message =
+        "{\"session_id\":\"" + session_id_ + "\",\"type\":\"mcp\",\"payload\":" + payload + "}";
+    SendText(message);
+}
+
+bool Protocol::IsTimeout() const {
+    const int kTimeoutSeconds = 120;
+    auto now = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(now - last_incoming_time_);
+    bool timeout = duration.count() > kTimeoutSeconds;
+    if (timeout) {
+        ESP_LOGE(TAG, "Channel timeout %ld seconds", (long)duration.count());
+    }
+    return timeout;
+}
+
+=== 7. main\protocols\mqtt_protocol.cc (第 201~300 行) ===
+bool MqttProtocol::SendText(const std::string& text) {
+    if (publish_topic_.empty()) {
+        return false;
+    }
+    if (!mqtt_->Publish(publish_topic_, text)) {
+        ESP_LOGE(TAG, "Failed to publish message: %s", text.c_str());
+        SetError(Lang::Strings::SERVER_ERROR);
+        return false;
+    }
+    return true;
+}
+
+bool MqttProtocol::SendAudio(std::unique_ptr<AudioStreamPacket> packet) {
+    constexpr size_t kAudioHeaderSize = 16;
+
+    // Keep the critical section short: only snapshot the channel state here.
+    // udp->Send() below may block waiting for the modem, and the UDP receive
+    // callback needs channel_mutex_ on the modem's AT event task.
+    std::shared_ptr<Udp> udp;
+    std::string nonce;
+    uint32_t sequence;
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        if (udp_ == nullptr) {
+            return false;
+        }
+        if (aes_nonce_.size() != kAudioHeaderSize || packet->payload.size() > UINT16_MAX) {
+            ESP_LOGE(TAG, "Invalid AES nonce or audio payload length: %zu", packet->payload.size());
+            return false;
+        }
+        udp = udp_;
+        nonce = aes_nonce_;
+        sequence = htonl(++local_sequence_);
+        ++tx_audio_packets_;
+        if (tx_audio_packets_ == 1 || (tx_audio_packets_ % 50) == 0) {
+            ESP_LOGI(TAG, "MQTT_AUDIO_TX packet_count=%lu sequence=%lu",
+                     (unsigned long)tx_audio_packets_,
+                     (unsigned long)ntohl(sequence));
+        }
+    }
+
+    const uint16_t payload_len = htons(static_cast<uint16_t>(packet->payload.size()));
+    const uint32_t timestamp = htonl(packet->timestamp);
+    memcpy(nonce.data() + 2, &payload_len, sizeof(payload_len));
+    memcpy(nonce.data() + 8, &timestamp, sizeof(timestamp));
+    memcpy(nonce.data() + 12, &sequence, sizeof(sequence));
+
+    std::string encrypted;
+    encrypted.resize(nonce.size() + packet->payload.size());
+    memcpy(encrypted.data(), nonce.data(), nonce.size());
+
+    if (!CryptAesCtr(reinterpret_cast<const uint8_t*>(packet->payload.data()),
+                     packet->payload.size(), reinterpret_cast<const uint8_t*>(nonce.data()),
+                     reinterpret_cast<uint8_t*>(&encrypted[nonce.size()]))) {
+        ESP_LOGE(TAG, "Failed to encrypt audio data");
+        return false;
+    }
+
+    // Send without holding channel_mutex_ (see above).
+    const int send_result = udp->Send(encrypted);
+    if (send_result <= 0) {
+        ESP_LOGW(TAG, "MQTT_AUDIO_TX_RESULT status=fail result=%d sequence=%lu bytes=%zu",
+                 send_result, (unsigned long)ntohl(sequence), encrypted.size());
+        return false;
+    }
+    if ((ntohl(sequence) == 1) || ((ntohl(sequence) % 50) == 0)) {
+        ESP_LOGI(TAG, "MQTT_AUDIO_TX_RESULT status=ok sequence=%lu bytes=%d",
+                 (unsigned long)ntohl(sequence), send_result);
+    }
+    return true;
+}
+
+void MqttProtocol::CloseAudioChannel(bool send_goodbye) {
+    awaiting_hello_ = false;
+    std::shared_ptr<Udp> udp;
+    {
+        std::lock_guard<std::mutex> lock(channel_mutex_);
+        ++channel_generation_;
+        probe_channel_.reset();
+        if (probe_timer_ != nullptr) {
+            esp_timer_stop(probe_timer_);
+        }
+        udp = std::move(udp_);
+    }
+    udp.reset();
+
+    ESP_LOGI(TAG, "Closing audio channel, send_goodbye: %d", send_goodbye);
+
+    // Only send goodbye when client initiates the close
+    // Don't send if server already sent goodbye (to avoid ping-pong)
+    if (send_goodbye) {
+        std::string message = "{";
+        message += "\"session_id\":\"" + session_id_ + "\",";
+        message += "\"type\":\"goodbye\"";
+        message += "}";
+        SendText(message);
+    }
+
+    if (on_audio_channel_closed_ != nullptr) {
+        on_audio_channel_closed_();
+
+=== 8. main\audio\audio_service.cc (第 856~900 行) ===
+        if (input_resampler_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create input resampler, error code: %d", resampler_ret);
+        }
+    }
+
+#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32P4 || CONFIG_IDF_TARGET_ESP32S31
+    audio_engine_ = std::make_unique<AfeAudioEngine>();
+#else
+    audio_engine_ = std::make_unique<LiteAudioEngine>();
+#endif
+    audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
+        mic_diag_.afe_output_frames.fetch_add(1, std::memory_order_relaxed);
+        PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+    });
+    audio_engine_->OnVadStateChange([this](bool speaking) {
+        mic_diag_.vad_speaking_events.fetch_add(1, std::memory_order_relaxed);
+        const bool previous = mic_diag_.vad_last_state.exchange(speaking, std::memory_order_relaxed);
+        if (previous != speaking) {
+            ESP_LOGI(TAG, "MIC_PIPE_VAD speaking=%s bits=0x%lx",
+                     speaking ? "true" : "false",
+                     (unsigned long)xEventGroupGetBits(event_group_));
+        }
+        // Microphone/VAD is an independent uplink pipeline. URL playback state
+        // must never suppress microphone speech detection.
+        voice_detected_ = speaking;
+        if (callbacks_.on_vad_change) {
+            callbacks_.on_vad_change(speaking);
+        }
+    });
+
+    audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
+        xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+        if (callbacks_.on_wake_word_detected) {
+            callbacks_.on_wake_word_detected(wake_word);
+        }
+    });
+
+    esp_timer_create_args_t audio_power_timer_args = {
+        .callback =
+            [](void* arg) {
+                AudioService* audio_service = (AudioService*)arg;
+                audio_service->CheckAndUpdateAudioPowerState();
+            },
+        .arg = this,
+        .dispatch_method = ESP_TIMER_TASK,
+
+=== 9. main\audio\audio_service.cc (第 1316~1470 行) ===
+            audio_queue_cv_.notify_all();
+            lock.unlock();
+            if (notify_drained && callbacks_.on_playback_drained) {
+                callbacks_.on_playback_drained();
+            }
+            lock.lock();
+        }
+        if (!audio_encode_queue_.empty()) {
+            auto task = std::move(audio_encode_queue_.front());
+            audio_encode_queue_.pop_front();
+            audio_queue_cv_.notify_all();
+            lock.unlock();
+
+            auto packet = std::make_unique<AudioStreamPacket>();
+            packet->frame_duration = OPUS_FRAME_DURATION_MS;
+            packet->sample_rate = 16000;
+            packet->timestamp = task.timestamp;
+
+            if (opus_encoder_ != nullptr && task.pcm.size() == encoder_frame_size_) {
+                packet->payload.resize(encoder_outbuf_size_);
+                esp_audio_enc_in_frame_t in = {
+                    .buffer = (uint8_t*)(task.pcm.data()),
+                    .len = (uint32_t)(encoder_frame_size_ * sizeof(int16_t)),
+                };
+                esp_audio_enc_out_frame_t out = {
+                    .buffer = packet->payload.data(),
+                    .len = (uint32_t)encoder_outbuf_size_,
+                    .encoded_bytes = 0,
+                };
+                auto ret = esp_opus_enc_process(opus_encoder_, &in, &out);
+                if (ret == ESP_AUDIO_ERR_OK) {
+                    packet->payload.resize(out.encoded_bytes);
+
+                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                        {
+                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                            if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                audio_send_queue_.pop_front();
+                                mic_diag_.send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+                            }
+                            audio_send_queue_.push_back(std::move(packet));
+                        }
+                        if (callbacks_.on_send_queue_available) {
+                            callbacks_.on_send_queue_available();
+                        }
+                    } else if (task.type == kAudioTaskTypeEncodeToTestingQueue) {
+                        bool testing_queue_full = false;
+                        {
+                            std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                            testing_queue_full = !audio_testing_queue_.push_back(std::move(packet));
+                        }
+                        if (testing_queue_full && callbacks_.on_audio_testing_queue_full) {
+                            callbacks_.on_audio_testing_queue_full();
+                        }
+                    }
+                    debug_statistics_.encode_count++;
+                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
+                        mic_diag_.opus_encoded_frames.fetch_add(1, std::memory_order_relaxed);
+                    }
+                } else {
+                    ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
+                }
+            } else {
+                ESP_LOGE(TAG,
+                         "Failed to encode audio: encoder not configured or invalid frame size "
+                         "(got %u, expected %u)",
+                         task.pcm.size(), encoder_frame_size_);
+            }
+            lock.lock();
+        }
+    }
+
+    ESP_LOGW(TAG, "Opus codec task stopped");
+}
+
+void AudioService::SetDecodeSampleRate(int sample_rate, int frame_duration) {
+    if (decoder_sample_rate_ == sample_rate && decoder_duration_ms_ == frame_duration) {
+        return;
+    }
+    std::unique_lock<std::mutex> decoder_lock(decoder_mutex_);
+    if (opus_decoder_ != nullptr) {
+        esp_opus_dec_close(opus_decoder_);
+        opus_decoder_ = nullptr;
+    }
+    decoder_lock.unlock();
+    esp_opus_dec_cfg_t opus_dec_cfg = OPUS_DEC_CFG(sample_rate, frame_duration);
+    auto ret = esp_opus_dec_open(&opus_dec_cfg, sizeof(esp_opus_dec_cfg_t), &opus_decoder_);
+    if (opus_decoder_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create audio decoder, error code: %d", ret);
+        return;
+    }
+    decoder_sample_rate_ = sample_rate;
+    decoder_duration_ms_ = frame_duration;
+    decoder_frame_size_ = decoder_sample_rate_ / 1000 * frame_duration;
+
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (decoder_sample_rate_ != codec->output_sample_rate()) {
+        ESP_LOGI(TAG, "Resampling audio from %d to %d", decoder_sample_rate_,
+                 codec->output_sample_rate());
+        if (output_resampler_ != nullptr) {
+            esp_ae_rate_cvt_close(output_resampler_);
+            output_resampler_ = nullptr;
+        }
+        esp_ae_rate_cvt_cfg_t output_resampler_cfg =
+            RATE_CVT_CFG(decoder_sample_rate_, codec->output_sample_rate(), ESP_AUDIO_MONO);
+        auto resampler_ret = esp_ae_rate_cvt_open(&output_resampler_cfg, &output_resampler_);
+        if (output_resampler_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create output resampler, error code: %d", resampler_ret);
+        }
+    }
+}
+
+void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm) {
+    AudioTask task;
+    task.type = type;
+    task.pcm = std::move(pcm);
+
+    uint32_t dropped_total = 0;
+    {
+        std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+
+        if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
+            task.timestamp = timestamp_queue_.front();
+            timestamp_queue_.pop_front();
+        }
+
+        // Microphone uplink is independent of YouTube playback. Its lifetime
+        // is controlled by the audio processor/state machine, not URL state.
+
+
+
+        if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+            audio_encode_queue_.pop_front();
+            dropped_total = ++debug_statistics_.encode_drop_count;
+            if (type == kAudioTaskTypeEncodeToSendQueue) {
+                mic_diag_.encode_queue_drops.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        audio_encode_queue_.push_back(std::move(task));
+        audio_queue_cv_.notify_all();
+    }
+
+    if (dropped_total > 0) {
+        int64_t now = esp_timer_get_time();
+        if (now - last_encode_drop_log_time_ >= 1000000) {
+            last_encode_drop_log_time_ = now;
+            ESP_LOGW(TAG, "Encode queue is full, dropping oldest frame (dropped %lu so far)",
+                     (unsigned long)dropped_total);
+        }
+    }
+}
+
+bool AudioService::PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait) {
+    std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+    const uint32_t generation = playback_generation_;
+
+=== 10. main\audio\engines\afe_audio_engine.cc (第 466~510 行) ===
+
+    int model_index = result->wakenet_model_index - 1;
+    if (model_index < 0 || model_index >= static_cast<int>(wake_words_.size())) {
+        ESP_LOGE(TAG, "Invalid WakeNet model index: %d", result->wakenet_model_index);
+        return;
+    }
+
+    last_detected_wake_word_ = wake_words_[model_index];
+    xEventGroupClearBits(event_group_, kWakeWordEnabled);
+    // UpdateActiveState marks the AFE controls dirty; the next loop iteration
+    // of ProcessingTask disables WakeNet via ApplyAfeControls.
+    UpdateActiveState();
+    if (wake_word_detected_callback_) {
+        wake_word_detected_callback_(last_detected_wake_word_);
+    }
+}
+
+void AfeAudioEngine::HandleVoiceResult(const afe_fetch_result_t* result) {
+    if (output_reset_pending_.exchange(false)) {
+        output_buffer_.clear();
+    }
+    if (vad_state_change_callback_) {
+        if (result->vad_state == VAD_SPEECH && !is_speaking_) {
+            is_speaking_ = true;
+            vad_state_change_callback_(true);
+        } else if (result->vad_state == VAD_SILENCE && is_speaking_) {
+            is_speaking_ = false;
+            vad_state_change_callback_(false);
+        }
+    }
+    if (!output_callback_) {
+        return;
+    }
+
+    size_t samples = result->data_size / sizeof(int16_t);
+    output_buffer_.insert(output_buffer_.end(), result->data, result->data + samples);
+    while (output_buffer_.size() >= static_cast<size_t>(frame_samples_)) {
+        if (output_buffer_.size() == static_cast<size_t>(frame_samples_)) {
+            output_callback_(std::move(output_buffer_));
+            output_buffer_.clear();
+            output_buffer_.reserve(frame_samples_);
+        } else {
+            output_callback_(std::vector<int16_t>(output_buffer_.begin(),
+                                                  output_buffer_.begin() + frame_samples_));
+            output_buffer_.erase(output_buffer_.begin(), output_buffer_.begin() + frame_samples_);

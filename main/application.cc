@@ -93,6 +93,9 @@ void Application::Initialize() {
     callbacks.on_playback_drained = [this]() {
         xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
     };
+    callbacks.on_playback_activity_changed = [this]() {
+        xEventGroupSetBits(event_group_, MAIN_EVENT_PLAYBACK_DRAINED);
+    };
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
@@ -248,7 +251,7 @@ void Application::Run() {
             // Deferred listening start (auto mode): the playback queue has
             // drained, so it is now safe to enable voice processing.
             if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
-                audio_service_.IsPlaybackIdle()) {
+                audio_service_.IsPlaybackIdleForListening()) {
                 pending_listening_start_ = false;
                 StartListeningAudio();
             }
@@ -740,7 +743,16 @@ void Application::InitializeProtocol() {
             }
         } else if (strcmp(type->valuestring, "stt") == 0) {
             auto text = cJSON_GetObjectItem(root, "text");
-            if (cJSON_IsString(text)) {
+
+            if (!cJSON_IsString(text)) {
+                ESP_LOGW(TAG, "STT_RX_ERROR: missing or invalid text field");
+                return;
+            }
+
+            ESP_LOGI(TAG, "STT_RX: text_len=%u",
+                (unsigned)strlen(text->valuestring));
+
+            {
                 std::vector<TextGlyph> glyphs;
                 uint8_t bpp = 0;
                 if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
@@ -988,6 +1000,11 @@ void Application::HandleWakeWordDetectedEvent() {
     auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
+     // 喚醒時先暫停 YouTube；對話/TTS 使用獨立佇列，不會被暫停的音樂卡住。
+    if (audio_service_.IsUrlMusicActive()) {
+        audio_service_.PauseUrl();
+    }
+
     if (state == kDeviceStateIdle) {
         BeginWakeWordInvoke(wake_word);
     } else if (state == kDeviceStateNotifying) {
@@ -1103,23 +1120,33 @@ void Application::HandleStateChangedEvent() {
             }
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
+            // 對話結束回到待機後，從原本的 URL/解碼位置繼續播放。
+            audio_service_.ResumeUrl();
             break;
         case kDeviceStateConnecting:
             display->SetStatus(Lang::Strings::CONNECTING);
             display->SetEmotion("neutral");
             display->SetChatMessage("system", "");
             break;
-        case kDeviceStateListening:
+        case kDeviceStateListening:{
             display->SetStatus(Lang::Strings::LISTENING);
             display->SetEmotion("neutral");
 
-            // Make sure the audio processor is running
-            if (play_popup_on_listening_ || !audio_service_.IsAudioProcessorRunning()) {
+            // Non-realtime modes disable voice processing while speaking, so
+            // they must explicitly re-enter StartListeningAudio() even if the
+            // AudioService event bit is stale and still reports RUNNING.
+            const bool processor_running = audio_service_.IsAudioProcessorRunning();
+            ESP_LOGI(TAG, "MIC_PIPE listening_entry mode=%d processor_running=%d",
+                     static_cast<int>(listening_mode_), processor_running ? 1 : 0);
+            if (play_popup_on_listening_ ||
+                listening_mode_ != kListeningModeRealtime ||
+                !processor_running) {
                 // For auto mode, wait for the playback queue to drain before enabling
                 // voice processing. This prevents audio truncation when STOP arrives
                 // late due to network jitter. Instead of blocking the main loop here,
                 // defer the start until MAIN_EVENT_PLAYBACK_DRAINED arrives.
-                if (listening_mode_ == kListeningModeAutoStop && !audio_service_.IsPlaybackIdle()) {
+                if (listening_mode_ == kListeningModeAutoStop &&
+                    !audio_service_.IsPlaybackIdleForListening()) {
                     pending_listening_start_ = true;
                 } else {
                     StartListeningAudio();
@@ -1128,20 +1155,33 @@ void Application::HandleStateChangedEvent() {
                 ConfigureWakeWordForListening();
             }
             break;
-        case kDeviceStateSpeaking:
+        }
+        case kDeviceStateSpeaking: {
             display->SetStatus(Lang::Strings::SPEAKING);
 
             if (listening_mode_ != kListeningModeRealtime) {
                 audio_service_.EnableVoiceProcessing(false);
-                // Only AFE wake word can be detected in speaking mode
-                audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
             }
+
+            // Wake-word barge-in during speaker playback is safe only when the
+            // codec provides a playback-reference channel for AEC. The
+            // CompactWifiBoardLCD uses NoAudioCodecSimplex without that channel;
+            // its microphone hears the assistant's own TTS and can trigger a
+            // false second wake-word event, aborting the reply.
+            const bool wake_word_barge_in = audio_service_.IsAfeWakeWord() &&
+                                            audio_service_.HasAecReference();
+            if (audio_service_.IsAfeWakeWord() && !audio_service_.HasAecReference()) {
+                ESP_LOGW(TAG, "Wake-word barge-in disabled during speaker playback: no AEC reference channel");
+            }
+            audio_service_.EnableWakeWordDetection(wake_word_barge_in);
             audio_service_.ResetDecoder();
             break;
+        }
         case kDeviceStateNotifying:
             display->SetStatus(Lang::Strings::SPEAKING);
             audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord() &&
+                                                   audio_service_.HasAecReference());
             break;
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);

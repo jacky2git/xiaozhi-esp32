@@ -1,0 +1,391 @@
+﻿=== git status --short ===
+AM build_log.txt
+M  main/application.cc
+MM main/audio/audio_service.cc
+MM main/audio/audio_service.h
+ M main/protocols/mqtt_protocol.cc
+ M main/protocols/mqtt_protocol.h
+A  main2.zip
+?? main/audio/audio_service.cc.rej
+?? main/audio/audio_service.h.rej
+?? main_V3.zip
+?? v3_audio_diagnostics.patch
+?? v3_audio_diagnostics_consolidated.patch
+?? v3_audio_vad_uplink_diagnostics.patch
+?? youtube_mic_independent_pipelines.patch
+
+=== git rev-parse HEAD ===
+dd750d38a01b51b1fd466a4026e34b0631caf9b4
+
+=== git branch --show-current ===
+youtubePause
+
+=== git diff ===
+diff --git a/main/audio/audio_service.cc b/main/audio/audio_service.cc
+index f2c5ba5..f5f0141 100644
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -1,4 +1,4 @@
+-// audio_service.cc 憿園
++嚜?/ audio_service.cc 憿園
+ 
+ #include "audio_service.h"
+ #include <esp_log.h>
+@@ -268,6 +268,11 @@ bool AudioService::PlayUrl(const std::string& url) {
+ 
+     {
+         std::lock_guard<std::mutex> lock(audio_queue_mutex_);
++        url_playback_queue_.clear();
++        // A new URL session starts a new local frame sequence. An old
++        // in-flight frame is stale by generation and is not counted here.
++        url_pending_output_count_ = 0;
++        url_next_frame_sequence_ = 0;
+         url_stream_active_.store(true);
+         url_music_active_.store(true);
+         url_decoder_paused_ = false;
+@@ -854,20 +859,19 @@ if (!default_decoders_registered) {
+     audio_engine_ = std::make_unique<LiteAudioEngine>();
+ #endif
+     audio_engine_->OnOutput([this](std::vector<int16_t>&& data) {
++        mic_diag_.afe_output_frames.fetch_add(1, std::memory_order_relaxed);
+         PushTaskToEncodeQueue(kAudioTaskTypeEncodeToSendQueue, std::move(data));
+     });
+     audio_engine_->OnVadStateChange([this](bool speaking) {
+-    if (url_music_active_.load()) {
+-        voice_detected_ = false;
+-        return;
+-    }
+-
+-    voice_detected_ = speaking;
++        mic_diag_.vad_speaking_events.fetch_add(1, std::memory_order_relaxed);
++        // Microphone/VAD is an independent uplink pipeline. URL playback state
++        // must never suppress microphone speech detection.
++        voice_detected_ = speaking;
++        if (callbacks_.on_vad_change) {
++            callbacks_.on_vad_change(speaking);
++        }
++    });
+ 
+-    if (callbacks_.on_vad_change) {
+-        callbacks_.on_vad_change(speaking);
+-    }
+-});
+     audio_engine_->OnWakeWordDetected([this](const std::string& wake_word) {
+         xEventGroupClearBits(event_group_, AS_EVENT_WAKE_WORD_RUNNING);
+         if (callbacks_.on_wake_word_detected) {
+@@ -970,6 +974,7 @@ void AudioService::Stop() {
+             audio_encode_queue_.clear();
+             audio_decode_queue_.clear();
+             audio_playback_queue_.clear();
++            url_playback_queue_.clear();
+             url_pending_output_count_ = url_output_in_flight_ ? 1 : 0;
+             audio_testing_queue_.clear();
+ 
+@@ -1096,9 +1101,29 @@ void AudioService::AudioInputTask() {
+             int samples = 160;
+             std::vector<int16_t> data;
+             if (ReadAudioData(data, 16000, samples)) {
++                mic_diag_.capture_frames.fetch_add(1, std::memory_order_relaxed);
+                 audio_engine_->Feed(std::move(data));
++
++                // Low-rate diagnostic snapshot; no per-frame logging in the audio hot path.
++                const int64_t now_us = esp_timer_get_time();
++                int64_t last_us = mic_diag_.last_report_us.load(std::memory_order_relaxed);
++                if (now_us - last_us >= 5000000 &&
++                    mic_diag_.last_report_us.compare_exchange_strong(
++                        last_us, now_us, std::memory_order_relaxed)) {
++                    ESP_LOGI(TAG,
++                             "MIC_PIPE bits=0x%lx capture=%lu read_fail=%lu afe_out=%lu vad_events=%lu opus=%lu enc_drop=%lu send_drop=%lu",
++                             (unsigned long)xEventGroupGetBits(event_group_),
++                             (unsigned long)mic_diag_.capture_frames.load(),
++                             (unsigned long)mic_diag_.capture_read_failures.load(),
++                             (unsigned long)mic_diag_.afe_output_frames.load(),
++                             (unsigned long)mic_diag_.vad_speaking_events.load(),
++                             (unsigned long)mic_diag_.opus_encoded_frames.load(),
++                             (unsigned long)mic_diag_.encode_queue_drops.load(),
++                             (unsigned long)mic_diag_.send_queue_drops.load());
++                }
+                 continue;
+             }
++            mic_diag_.capture_read_failures.fetch_add(1, std::memory_order_relaxed);
+         }
+ 
+         vTaskDelay(pdMS_TO_TICKS(10));
+@@ -1110,22 +1135,40 @@ void AudioService::AudioInputTask() {
+ void AudioService::AudioOutputTask() {
+     while (true) {
+         std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+-        audio_queue_cv_.wait(
+-            lock, [this]() { return !audio_playback_queue_.empty() || service_stopped_.load(); });
++        audio_queue_cv_.wait(lock, [this]() {
++            const bool voice_processing =
++                (xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING) != 0;
++            const bool url_output_allowed = url_playback_paused_.load() || !voice_processing;
++            return service_stopped_.load() || !audio_playback_queue_.empty() ||
++                   (!url_playback_queue_.empty() && url_output_allowed);
++        });
+         if (service_stopped_.load()) {
+             break;
+         }
+ 
+-        auto task = std::move(audio_playback_queue_.front());
+-        audio_playback_queue_.pop_front();
++        // One physical I2S speaker: assistant/server playback has priority.
++        // URL PCM remains in its own queue and is selected when the priority
++        // queue is empty. Paused URL frames already queued are drained so
++        // PauseUrl() can acknowledge a clean pause boundary.
++        AudioTask task;
++        if (!audio_playback_queue_.empty()) {
++            task = std::move(audio_playback_queue_.front());
++            audio_playback_queue_.pop_front();
++        } else {
++            task = std::move(url_playback_queue_.front());
++            url_playback_queue_.pop_front();
++        }
+         output_in_flight_ = true;
+         url_output_in_flight_ = task.is_url_music;
+         audio_queue_cv_.notify_all();
+ 
+-        const bool stale_url_task =
+-            task.is_url_music &&
++        const bool stale_url_task = task.is_url_music &&
+             task.url_generation != url_playback_generation_.load();
+-
++        if (task.is_url_music) {
++            ESP_LOGD(TAG, "YouTube PCM frame=%lu generation=%lu",
++                     (unsigned long)task.url_frame_sequence,
++                     (unsigned long)task.url_generation);
++        }
+         lock.unlock();
+ 
+         if (!stale_url_task) {
+@@ -1134,25 +1177,24 @@ void AudioService::AudioOutputTask() {
+                 esp_timer_start_periodic(audio_power_timer_, AUDIO_POWER_CHECK_INTERVAL_MS * 1000);
+                 codec_->EnableOutput(true);
+             }
+-
+-        if (task.playback_id != 0 && callbacks_.on_playback_progress) {
+-            callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+-        }
+-
+-        codec_->OutputData(task.pcm);
+-
+-        last_output_time_ = std::chrono::steady_clock::now();
+-        debug_statistics_.playback_count++;
++            if (!task.is_url_music && task.playback_id != 0 && callbacks_.on_playback_progress) {
++                callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
++            }
++            codec_->OutputData(task.pcm);
++            last_output_time_ = std::chrono::steady_clock::now();
++            debug_statistics_.playback_count++;
+         } else {
+             ESP_LOGI(TAG, "Skip stale YouTube PCM: task=%lu current=%lu",
+-             (unsigned long)task.url_generation,
+-             (unsigned long)url_playback_generation_.load());
++                     (unsigned long)task.url_generation,
++                     (unsigned long)url_playback_generation_.load());
+         }
+ 
+         bool notify_drained = false;
+         lock.lock();
+ #if CONFIG_USE_SERVER_AEC
+-        if (task.timestamp > 0) {
++        // Server AEC timestamps belong only to server-originated playback.
++        // Never mix local YouTube PCM into the microphone/server timestamp FIFO.
++        if (!task.is_url_music && task.timestamp > 0) {
+             if (timestamp_queue_.full()) {
+                 timestamp_queue_.pop_front();
+             }
+@@ -1162,7 +1204,8 @@ void AudioService::AudioOutputTask() {
+         output_in_flight_ = false;
+         if (task.is_url_music) {
+             url_output_in_flight_ = false;
+-            if (url_pending_output_count_ > 0) {
++            if (task.url_generation == url_playback_generation_.load() &&
++                url_pending_output_count_ > 0) {
+                 --url_pending_output_count_;
+             }
+         }
+@@ -1174,7 +1217,6 @@ void AudioService::AudioOutputTask() {
+             callbacks_.on_playback_drained();
+         }
+     }
+-
+     ESP_LOGW(TAG, "Audio output task stopped");
+ }
+ 
+@@ -1292,6 +1334,7 @@ void AudioService::OpusCodecTask() {
+                             std::lock_guard<std::mutex> lock2(audio_queue_mutex_);
+                             if (audio_send_queue_.size() >= MAX_SEND_PACKETS_IN_QUEUE) {
+                                 audio_send_queue_.pop_front();
++                                mic_diag_.send_queue_drops.fetch_add(1, std::memory_order_relaxed);
+                             }
+                             audio_send_queue_.push_back(std::move(packet));
+                         }
+@@ -1309,6 +1352,9 @@ void AudioService::OpusCodecTask() {
+                         }
+                     }
+                     debug_statistics_.encode_count++;
++                    if (task.type == kAudioTaskTypeEncodeToSendQueue) {
++                        mic_diag_.opus_encoded_frames.fetch_add(1, std::memory_order_relaxed);
++                    }
+                 } else {
+                     ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
+                 }
+@@ -1376,16 +1422,17 @@ void AudioService::PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t
+             timestamp_queue_.pop_front();
+         }
+ 
+-        // YouTube ?剜??嚗?撠??祈??喲 Opus ?喲???-        // ???喳歇???綽??踹? Server AEC ???單???-        if (type == kAudioTaskTypeEncodeToSendQueue &&
+-           url_music_active_.load()) {
+-              return;
+-        }
++        // Microphone uplink is independent of YouTube playback. Its lifetime
++        // is controlled by the audio processor/state machine, not URL state.
++
++
+ 
+         if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+             audio_encode_queue_.pop_front();
+             dropped_total = ++debug_statistics_.encode_drop_count;
++            if (type == kAudioTaskTypeEncodeToSendQueue) {
++                mic_diag_.encode_queue_drops.fetch_add(1, std::memory_order_relaxed);
++            }
+         }
+         audio_encode_queue_.push_back(std::move(task));
+         audio_queue_cv_.notify_all();
+@@ -1427,7 +1474,6 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
+     if (pcm.empty() || codec_ == nullptr) {
+         return false;
+     }
+-
+     if (sample_rate != codec_->output_sample_rate()) {
+         ESP_LOGE(TAG, "PlayPcm sample-rate mismatch: got %d, expected %d", sample_rate,
+                  codec_->output_sample_rate());
+@@ -1435,67 +1481,59 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
+     }
+ 
+     std::unique_lock<std::mutex> lock(audio_queue_mutex_);
+-    const uint32_t generation = playback_generation_;
++    const uint32_t url_generation = url_playback_generation_.load();
+ 
+-    // Pause may arrive after decode completed but before this PCM is queued.
+-    // Hold this decoded block in the URL task until ResumeUrl() releases it.
+-    while (url_playback_paused_.load() &&
+-           !service_stopped_.load() &&
+-           !url_playback_abort_.load() &&
+-           generation == playback_generation_) {
++    // Keep decoded URL PCM in the URL-only queue while paused. HTTP/MP3 state
++    // remains owned by UrlDecodeTask and is resumed without restarting it.
++    while (url_playback_paused_.load() && !service_stopped_.load() &&
++           !url_playback_abort_.load() && url_generation == url_playback_generation_.load()) {
+         url_decoder_paused_ = true;
+         audio_queue_cv_.notify_all();
+-        audio_queue_cv_.wait(lock, [this, generation]() {
++        audio_queue_cv_.wait(lock, [this, url_generation]() {
+             return !url_playback_paused_.load() || service_stopped_.load() ||
+-                   url_playback_abort_.load() || generation != playback_generation_;
++                   url_playback_abort_.load() ||
++                   url_generation != url_playback_generation_.load();
+         });
+     }
+     url_decoder_paused_ = false;
+ 
+-    while (audio_playback_queue_.full()) {
++    while (url_playback_queue_.full()) {
+         if (!wait) {
+             return false;
+         }
+-        audio_queue_cv_.wait(lock, [this, generation]() {
++        audio_queue_cv_.wait(lock, [this, url_generation]() {
+             return service_stopped_.load() || url_playback_abort_.load() ||
+-                   url_playback_paused_.load() || generation != playback_generation_ ||
+-                   !audio_playback_queue_.full();
++                   url_playback_paused_.load() ||
++                   url_generation != url_playback_generation_.load() ||
++                   !url_playback_queue_.full();
+         });
+-
+-        // A pause can arrive while waiting for queue capacity. Do not enqueue
+-        // the decoded block until ResumeUrl() releases the decoder gate.
+-        while (url_playback_paused_.load() &&
+-               !service_stopped_.load() &&
+-               !url_playback_abort_.load() &&
+-               generation == playback_generation_) {
++        while (url_playback_paused_.load() && !service_stopped_.load() &&
++               !url_playback_abort_.load() && url_generation == url_playback_generation_.load()) {
+             url_decoder_paused_ = true;
+             audio_queue_cv_.notify_all();
+-            audio_queue_cv_.wait(lock, [this, generation]() {
++            audio_queue_cv_.wait(lock, [this, url_generation]() {
+                 return !url_playback_paused_.load() || service_stopped_.load() ||
+-                       url_playback_abort_.load() || generation != playback_generation_;
++                       url_playback_abort_.load() ||
++                       url_generation != url_playback_generation_.load();
+             });
+         }
+         url_decoder_paused_ = false;
+     }
+ 
+-    if (service_stopped_.load() ||
+-        url_playback_abort_.load() ||
+-        generation != playback_generation_) {
++    if (service_stopped_.load() || url_playback_abort_.load() ||
++        url_generation != url_playback_generation_.load() || !url_stream_active_.load()) {
+         return false;
+     }
+ 
+     AudioTask task;
+     task.type = kAudioTaskTypePcmPlayback;
+     task.pcm = std::move(pcm);
+-
+-    // 璅??挾 PCM 靘 YouTube URL ?單?
+     task.is_url_music = true;
+-    task.url_generation = url_playback_generation_.load();
+-
+-    if (!audio_playback_queue_.push_back(std::move(task))) {
++    task.url_generation = url_generation;
++    task.url_frame_sequence = url_next_frame_sequence_++;
++    if (!url_playback_queue_.push_back(std::move(task))) {
+         return false;
+     }
+-
+     ++url_pending_output_count_;
+     playback_drained_notified_ = false;
+     audio_queue_cv_.notify_all();
+@@ -1601,11 +1639,17 @@ void AudioService::EnableVoiceProcessing(bool enable) {
+         }
+         audio_engine_->EnableVoiceProcessing(true);
+         xEventGroupSetBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++        ESP_LOGI(TAG, "MIC_PIPE processor_event=ON bits=0x%lx",
++                 (unsigned long)xEventGroupGetBits(event_group_));
++        audio_queue_cv_.notify_all();
+     } else {
+         if (audio_engine_initialized_) {
+             audio_engine_->EnableVoiceProcessing(false);
+         }
+         xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_PROCESSOR_RUNNING);
++        ESP_LOGI(TAG, "MIC_PIPE processor_event=OFF bits=0x%lx",
++                 (unsigned long)xEventGroupGetBits(event_group_));
++        audio_queue_cv_.notify_all();
+     }
+ }
+ 
+@@ -1685,7 +1729,8 @@ void AudioService::ResetDecoder() {
+         timestamp_queue_.clear();
+         audio_decode_queue_.clear();
+         audio_playback_queue_.clear();
+-        url_pending_output_count_ = url_output_in_flight_ ? 1 : 0;
++        // URL queue and its generation/counters are independent of the
++        // incoming Opus decoder reset.
+         audio_testing_queue_.clear();
+         notify_drained = MarkPlaybackDrainedLocked();
+         audio_queue_cv_.notify_all();
+@@ -1698,6 +1743,7 @@ void AudioService::ResetDecoder() {
+ bool AudioService::IsPlaybackDrainedLocked() const {
+     return audio_decode_queue_.empty() &&
+            audio_playback_queue_.empty() &&
++           url_playback_queue_.empty() &&
+            !decode_in_flight_ &&
+            !output_in_flight_ &&
+            !url_stream_active_.load();

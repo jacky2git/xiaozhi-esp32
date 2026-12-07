@@ -1,4 +1,4 @@
-#ifndef MQTT_PROTOCOL_H
+﻿#ifndef MQTT_PROTOCOL_H
 #define MQTT_PROTOCOL_H
 
 #include <esp_timer.h>
@@ -57,6 +57,10 @@ private:
     int udp_port_;
     uint32_t local_sequence_;
     uint32_t remote_sequence_;
+    uint32_t tx_audio_packets_ = 0;
+    uint32_t rx_audio_packets_ = 0;
+    uint32_t rx_sequence_gaps_ = 0;
+    uint32_t rx_sequence_duplicates_ = 0;
     esp_timer_handle_t reconnect_timer_;
 
     struct ProbeChannel {
