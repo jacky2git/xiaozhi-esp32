@@ -1,0 +1,222 @@
+﻿==================================================
+# 1. audio_service.cc (第 226 ~ 375 行)
+==================================================
+// =====================================================================
+// ?寞? B嚗TTP URL 瘚??
+// =====================================================================
+
+void AudioService::PlayUrl(const std::string& url) {
+    ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
+
+    std::unique_lock<std::mutex> url_lock(url_task_mutex_);
+
+    if (service_stopped_.load()) {
+        ESP_LOGW(TAG, "Audio service stopped, reject URL playback");
+        return;
+    }
+
+    // 閬??遙??甇?
+    url_playback_abort_.store(true);
+    audio_queue_cv_.notify_all();
+
+    // ?憭?敺?隞餃? 2 蝘?
+    for (int i = 0; i < 40; ++i) {
+        if (!url_task_active_.load()) {
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    if (url_task_active_.load()) {
+        ESP_LOGW(TAG, "Previous URL task still running, request cancelled");
+        return;
+    }
+
+    if (service_stopped_.load()) {
+        ESP_LOGW(TAG, "Audio service stopped during URL transition");
+        return;
+    }
+
+    // ?唳??脖蝙?冽??隞?楊??
+    url_playback_generation_.fetch_add(1);
+
+    url_playback_abort_.store(false);
+    url_task_active_.store(true);
+
+    {
+        std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+        url_stream_active_.store(true);
+        url_music_active_.store(true);
+        playback_drained_notified_ = false;
+    }
+
+    auto* arg = new std::pair<AudioService*, std::string>(this, url);
+
+    BaseType_t ret = xTaskCreate(
+        [](void* p) {
+            auto* ctx =
+                static_cast<std::pair<AudioService*, std::string>*>(p);
+
+            AudioService* self = ctx->first;
+
+            self->UrlDecodeTask(ctx->second);
+
+            delete ctx;
+
+            self->url_task_active_.store(false);
+            self->audio_queue_cv_.notify_all();
+
+            vTaskDelete(nullptr);
+        },
+        "url_mp3_decode",
+        16384,
+        arg,
+        5,
+        nullptr);
+
+    if (ret != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create URL decode task");
+        delete arg;
+
+        url_task_active_.store(false);
+
+        bool notify_drained = false;
+
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+            url_stream_active_.store(false);
+            url_music_active_.store(false);
+
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
+
+        if (notify_drained && callbacks_.on_playback_drained) {
+            callbacks_.on_playback_drained();
+        }
+    }
+}
+
+
+void AudioService::UrlDecodeTask(std::string url) {
+    ESP_LOGI(TAG, "UrlDecodeTask started: %s", url.c_str());
+
+    // 蝯曹??? URL 隞餃?蝯?
+    auto finish_stream = [this]() {
+        bool notify_drained = false;
+
+        {
+            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
+
+            url_stream_active_.store(false);
+
+            notify_drained = MarkPlaybackDrainedLocked();
+            audio_queue_cv_.notify_all();
+        }
+
+
+
+        if (notify_drained && callbacks_.on_playback_drained) {
+            callbacks_.on_playback_drained();
+        }
+    };
+
+    // ---- 1. ?? HTTP 瘚?----
+    esp_http_client_config_t http_cfg = {};
+    http_cfg.url = url.c_str();
+    http_cfg.buffer_size = 8192;
+    http_cfg.timeout_ms = 10000;
+    http_cfg.disable_auto_redirect = false;
+
+    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
+    if (client == nullptr) {
+        ESP_LOGE(TAG, "HTTP client init failed");
+        finish_stream();
+        return;
+    }
+
+    esp_err_t err = esp_http_client_open(client, 0);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
+        esp_http_client_cleanup(client);
+        finish_stream();
+        return;
+    }
+
+    int content_length = esp_http_client_fetch_headers(client);
+    ESP_LOGI(TAG, "HTTP connected, content_length=%d", content_length);
+
+        // ---- 2. ?? Simple Decoder嚗P3嚗?---
+    esp_audio_simple_dec_cfg_t dec_cfg = {};
+    dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;  // 摮挾? dec_type
+    // dec_cfg.dec_cfg ??cfg_size 靽?暺恕?喳
+
+
+==================================================
+# 2. compact_wifi_board_lcd.cc (第 116 ~ 180 行)
+==================================================
+    void InitializeButtons() {
+        boot_button_.OnClick([this]() {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() == kDeviceStateStarting) {
+                EnterWifiConfigMode();
+                return;
+            }
+            app.ToggleChatState();
+        });
+    }
+
+    // InitializeTools 敹◆?函掩?摰?
+    void InitializeTools() {
+        auto& mcp_server = McpServer::GetInstance();
+
+        static LampController lamp(LAMP_GPIO);
+
+        mcp_server.AddTool(
+            "self.audio.play_url",
+            "Play an audio stream from a given URL on the device's speaker.",
+            PropertyList({
+                Property("url", kPropertyTypeString)
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                std::string url = properties["url"].value<std::string>();
+                ESP_LOGI(TAG, "Play URL received: %s", url.c_str());
+                if (url.empty()) {
+                    return false;
+                }
+                auto& audio_service = Application::GetInstance().GetAudioService();
+                audio_service.PlayUrl(url);
+                return true;
+            }
+        );
+        ESP_LOGI(TAG, "MCP tool 'self.audio.play_url' registered.");
+    }
+
+public:
+    CompactWifiBoardLCD() :
+        boot_button_(BOOT_BUTTON_GPIO) {
+        InitializeSpi();
+        InitializeLcdDisplay();
+        InitializeButtons();
+        InitializeTools();
+        if (DISPLAY_BACKLIGHT_PIN != GPIO_NUM_NC) {
+            GetBacklight()->RestoreBrightness();
+        }
+    }
+
+    virtual Led* GetLed() override {
+        static SingleLed led(BUILTIN_LED_GPIO);
+        return &led;
+    }
+
+    virtual AudioCodec* GetAudioCodec() override {
+#ifdef AUDIO_I2S_METHOD_SIMPLEX
+        static NoAudioCodecSimplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_SPK_GPIO_BCLK, AUDIO_I2S_SPK_GPIO_LRCK, AUDIO_I2S_SPK_GPIO_DOUT,
+            AUDIO_I2S_MIC_GPIO_SCK, AUDIO_I2S_MIC_GPIO_WS, AUDIO_I2S_MIC_GPIO_DIN);
+#else
+        static NoAudioCodecDuplex audio_codec(AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
+            AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS, AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN);
+#endif
+        return &audio_codec;
+    }

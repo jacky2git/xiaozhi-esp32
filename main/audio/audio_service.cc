@@ -227,14 +227,14 @@ AudioService::~AudioService() {
 // 方案 B：HTTP URL 流播放
 // =====================================================================
 
-void AudioService::PlayUrl(const std::string& url) {
+bool AudioService::PlayUrl(const std::string& url) {
     ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
 
     std::unique_lock<std::mutex> url_lock(url_task_mutex_);
 
     if (service_stopped_.load()) {
         ESP_LOGW(TAG, "Audio service stopped, reject URL playback");
-        return;
+        return false;
     }
 
     // 要求舊任務停止
@@ -251,12 +251,12 @@ void AudioService::PlayUrl(const std::string& url) {
 
     if (url_task_active_.load()) {
         ESP_LOGW(TAG, "Previous URL task still running, request cancelled");
-        return;
+        return false;
     }
 
     if (service_stopped_.load()) {
         ESP_LOGW(TAG, "Audio service stopped during URL transition");
-        return;
+        return false;
     }
 
     // 新歌曲使用新的世代編號
@@ -296,28 +296,35 @@ void AudioService::PlayUrl(const std::string& url) {
         5,
         nullptr);
 
-    if (ret != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create URL decode task");
-        delete arg;
+        if (ret != pdPASS) {
+            ESP_LOGE(TAG, "Failed to create URL decode task");
+            delete arg;
 
-        url_task_active_.store(false);
+            url_task_active_.store(false);
 
-        bool notify_drained = false;
+            bool notify_drained = false;
 
-        {
-            std::lock_guard<std::mutex> lock(audio_queue_mutex_);
-            url_stream_active_.store(false);
-            url_music_active_.store(false);
+            {
+                std::lock_guard<std::mutex> lock(audio_queue_mutex_);
 
-            notify_drained = MarkPlaybackDrainedLocked();
-            audio_queue_cv_.notify_all();
+                url_stream_active_.store(false);
+                url_music_active_.store(false);
+
+                notify_drained = MarkPlaybackDrainedLocked();
+                audio_queue_cv_.notify_all();
+            }
+
+            if (notify_drained && callbacks_.on_playback_drained) {
+                callbacks_.on_playback_drained();
+            }
+
+            return false;
         }
 
-        if (notify_drained && callbacks_.on_playback_drained) {
-            callbacks_.on_playback_drained();
-        }
+        ESP_LOGI(TAG, "URL decode task created successfully");
+        return true;
     }
-}
+    
 
 
 void AudioService::UrlDecodeTask(std::string url) {

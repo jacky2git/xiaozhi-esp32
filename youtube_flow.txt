@@ -1,0 +1,498 @@
+﻿==================================================
+# 1. application.cc (第 691 ~ 870 行)
+==================================================
+            } else if (strcmp(state->valuestring, "stop") == 0) {
+                Schedule([this]() {
+                    if (GetDeviceState() == kDeviceStateSpeaking) {
+                        if (listening_mode_ == kListeningModeManualStop) {
+                            SetDeviceState(kDeviceStateIdle);
+                        } else {
+                            SetDeviceState(kDeviceStateListening);
+                        }
+                    }
+                });
+            } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+                auto text = cJSON_GetObjectItem(root, "text");
+                if (cJSON_IsString(text)) {
+                    std::vector<TextGlyph> glyphs;
+                    uint8_t bpp = 0;
+                    if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+                        glyphs.clear();
+                    }
+                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+                    Schedule([display, message = std::string(text->valuestring),
+                              glyphs = std::move(glyphs), bpp]() {
+                        display->AddTextGlyphs(glyphs, bpp);
+                        display->SetChatMessage("assistant", message.c_str());
+                    });
+                }
+            }
+        } else if (strcmp(type->valuestring, "stt") == 0) {
+            auto text = cJSON_GetObjectItem(root, "text");
+            if (cJSON_IsString(text)) {
+                std::vector<TextGlyph> glyphs;
+                uint8_t bpp = 0;
+                if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+                    glyphs.clear();
+                }
+                ESP_LOGI(TAG, ">> %s", text->valuestring);
+                Schedule([display, message = std::string(text->valuestring),
+                          glyphs = std::move(glyphs), bpp]() {
+                    display->AddTextGlyphs(glyphs, bpp);
+                    display->SetChatMessage("user", message.c_str());
+                });
+            }
+        } else if (strcmp(type->valuestring, "llm") == 0) {
+            auto emotion = cJSON_GetObjectItem(root, "emotion");
+            if (cJSON_IsString(emotion)) {
+                Schedule([display, emotion_str = std::string(emotion->valuestring)]() {
+                    display->SetEmotion(emotion_str.c_str());
+                });
+            }
+        } else if (strcmp(type->valuestring, "mcp") == 0) {
+            auto payload = cJSON_GetObjectItem(root, "payload");
+            if (cJSON_IsObject(payload)) {
+                McpServer::GetInstance().ParseMessage(payload);
+            }
+        } else if (strcmp(type->valuestring, "system") == 0) {
+            auto command = cJSON_GetObjectItem(root, "command");
+            if (cJSON_IsString(command)) {
+                ESP_LOGI(TAG, "System command: %s", command->valuestring);
+                if (strcmp(command->valuestring, "reboot") == 0) {
+                    // Do a reboot if user requests a OTA update
+                    Schedule([this]() { Reboot(); });
+                } else {
+                    ESP_LOGW(TAG, "Unknown system command: %s", command->valuestring);
+                }
+            }
+        } else if (strcmp(type->valuestring, "alert") == 0) {
+            auto status = cJSON_GetObjectItem(root, "status");
+            auto message = cJSON_GetObjectItem(root, "message");
+            auto emotion = cJSON_GetObjectItem(root, "emotion");
+            if (cJSON_IsString(status) && cJSON_IsString(message) && cJSON_IsString(emotion)) {
+                Alert(status->valuestring, message->valuestring, emotion->valuestring,
+                      Lang::Sounds::OGG_VIBRATION);
+            } else {
+                ESP_LOGW(TAG, "Alert command requires status, message and emotion");
+            }
+#if CONFIG_RECEIVE_CUSTOM_MESSAGE
+        } else if (strcmp(type->valuestring, "custom") == 0) {
+            auto payload = cJSON_GetObjectItem(root, "payload");
+            CJsonStringUniquePtr root_json(cJSON_PrintUnformatted(root));
+            ESP_LOGI(TAG, "Received custom message: %s", root_json ? root_json.get() : "");
+            if (cJSON_IsObject(payload)) {
+                CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
+                if (payload_json) {
+                    Schedule([this, display, payload_str = std::string(payload_json.get())]() {
+                        display->SetChatMessage("system", payload_str.c_str());
+                    });
+                }
+            } else {
+                ESP_LOGW(TAG, "Invalid custom message format: missing payload");
+            }
+#endif
+        } else {
+            ESP_LOGW(TAG, "Unknown message type: %s", type->valuestring);
+        }
+    });
+
+    protocol_->Start();
+}
+
+void Application::ShowActivationCode(const std::string& code, const std::string& message) {
+    struct digit_sound {
+        char digit;
+        const std::string_view& sound;
+    };
+    static const std::array<digit_sound, 10> digit_sounds{
+        {digit_sound{'0', Lang::Sounds::OGG_0}, digit_sound{'1', Lang::Sounds::OGG_1},
+         digit_sound{'2', Lang::Sounds::OGG_2}, digit_sound{'3', Lang::Sounds::OGG_3},
+         digit_sound{'4', Lang::Sounds::OGG_4}, digit_sound{'5', Lang::Sounds::OGG_5},
+         digit_sound{'6', Lang::Sounds::OGG_6}, digit_sound{'7', Lang::Sounds::OGG_7},
+         digit_sound{'8', Lang::Sounds::OGG_8}, digit_sound{'9', Lang::Sounds::OGG_9}}};
+
+    // This sentence uses 9KB of SRAM, so we need to wait for it to finish
+    Alert(Lang::Strings::ACTIVATION, message.c_str(), "link", Lang::Sounds::OGG_ACTIVATION);
+
+    for (const auto& digit : code) {
+        auto it = std::find_if(digit_sounds.begin(), digit_sounds.end(),
+                               [digit](const digit_sound& ds) { return ds.digit == digit; });
+        if (it != digit_sounds.end()) {
+            audio_service_.PlaySound(it->sound);
+        }
+    }
+}
+
+void Application::Alert(const char* status, const char* message, const char* emotion,
+                        const std::string_view& sound) {
+    ESP_LOGW(TAG, "Alert [%s] %s: %s", emotion, status, message);
+    auto display = Board::GetInstance().GetDisplay();
+    display->SetStatus(status);
+    display->SetEmotion(emotion);
+    display->SetChatMessage("system", message);
+    if (!sound.empty()) {
+        audio_service_.PlaySound(sound);
+    }
+}
+
+void Application::DismissAlert() {
+    last_error_message_.clear();
+    if (GetDeviceState() == kDeviceStateIdle) {
+        auto display = Board::GetInstance().GetDisplay();
+        display->SetStatus(Lang::Strings::STANDBY);
+        display->SetEmotion("neutral");
+        display->SetChatMessage("system", "");
+    }
+}
+
+void Application::ToggleChatState() { xEventGroupSetBits(event_group_, MAIN_EVENT_TOGGLE_CHAT); }
+
+void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_START_LISTENING); }
+
+void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
+
+void Application::HandleToggleChatEvent() {
+    auto state = GetDeviceState();
+
+    if (state == kDeviceStateNotifying) {
+        StopNotification();
+        state = kDeviceStateIdle;
+    }
+
+    if (state == kDeviceStateActivating) {
+        SetDeviceState(kDeviceStateIdle);
+        return;
+    } else if (state == kDeviceStateWifiConfiguring) {
+        audio_service_.EnableAudioTesting(true);
+        SetDeviceState(kDeviceStateAudioTesting);
+        return;
+    } else if (state == kDeviceStateAudioTesting) {
+        audio_service_.EnableAudioTesting(false);
+        SetDeviceState(kDeviceStateWifiConfiguring);
+        return;
+    }
+
+    if (!protocol_) {
+        ESP_LOGE(TAG, "Protocol not initialized");
+        return;
+    }
+
+    if (state == kDeviceStateIdle) {
+        ListeningMode mode = GetDefaultListeningMode();
+        if (!protocol_->IsAudioChannelOpened()) {
+            SetDeviceState(kDeviceStateConnecting);
+
+==================================================
+# 2. 搜尋全專案 PlayUrl / play_url / youtube 相關邏輯
+==================================================
+
+  main\audio\audio_service.cc:225:
+  main\audio\audio_service.cc:226:// =====================================================================
+  main\audio\audio_service.cc:227:// 方案 B：HTTP URL 流播放
+  main\audio\audio_service.cc:228:// =====================================================================
+  main\audio\audio_service.cc:229:
+> main\audio\audio_service.cc:230:void AudioService::PlayUrl(const std::string& url) {
+  main\audio\audio_service.cc:231:    ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
+  main\audio\audio_service.cc:232:
+  main\audio\audio_service.cc:233:    std::unique_lock<std::mutex> url_lock(url_task_mutex_);
+  main\audio\audio_service.cc:234:
+  main\audio\audio_service.cc:235:    if (service_stopped_.load()) {
+  main\audio\audio_service.cc:236:        ESP_LOGW(TAG, "Audio service stopped, reject URL playback");
+  main\audio\audio_service.cc:237:        return;
+  main\audio\audio_service.cc:238:    }
+  main\audio\audio_service.cc:832:        std::lock_guard<std::mutex> url_lock(url_task_mutex_);
+  main\audio\audio_service.cc:833:
+  main\audio\audio_service.cc:834:        service_stopped_.store(true);
+  main\audio\audio_service.cc:835:        url_playback_abort_.store(true);
+  main\audio\audio_service.cc:836:
+> main\audio\audio_service.cc:837:        // 讓尚未輸出的舊 YouTube PCM 任務失效
+  main\audio\audio_service.cc:838:        url_playback_generation_.fetch_add(1);
+  main\audio\audio_service.cc:839:
+  main\audio\audio_service.cc:840:        audio_queue_cv_.notify_all();
+  main\audio\audio_service.cc:841:
+  main\audio\audio_service.cc:842:        xEventGroupSetBits(event_group_,
+  main\audio\audio_service.cc:843:                           AS_EVENT_AUDIO_TESTING_RUNNING |
+  main\audio\audio_service.cc:844:                           AS_EVENT_WAKE_WORD_RUNNING |
+  main\audio\audio_service.cc:845:                           AS_EVENT_AUDIO_PROCESSOR_RUNNING);
+  main\audio\audio_service.cc:1020:        codec_->OutputData(task.pcm);
+  main\audio\audio_service.cc:1021:
+  main\audio\audio_service.cc:1022:        last_output_time_ = std::chrono::steady_clock::now();
+  main\audio\audio_service.cc:1023:        debug_statistics_.playback_count++;
+  main\audio\audio_service.cc:1024:        } else {
+> main\audio\audio_service.cc:1025:            ESP_LOGI(TAG, "Skip stale YouTube PCM: task=%lu current=%lu",
+  main\audio\audio_service.cc:1026:             (unsigned long)task.url_generation,
+  main\audio\audio_service.cc:1027:             (unsigned long)url_playback_generation_.load());
+  main\audio\audio_service.cc:1028:        }
+  main\audio\audio_service.cc:1029:
+  main\audio\audio_service.cc:1030:        bool notify_drained = false;
+  main\audio\audio_service.cc:1031:        lock.lock();
+  main\audio\audio_service.cc:1032:#if CONFIG_USE_SERVER_AEC
+  main\audio\audio_service.cc:1033:        if (task.timestamp > 0) {
+  main\audio\audio_service.cc:1246:        if (type == kAudioTaskTypeEncodeToSendQueue && !timestamp_queue_.empty()) {
+  main\audio\audio_service.cc:1247:            task.timestamp = timestamp_queue_.front();
+  main\audio\audio_service.cc:1248:            timestamp_queue_.pop_front();
+  main\audio\audio_service.cc:1249:        }
+  main\audio\audio_service.cc:1250:
+> main\audio\audio_service.cc:1251:        // YouTube 播放期間，不將一般語音送入 Opus 傳送佇列。
+  main\audio\audio_service.cc:1252:        // 時間戳已先取出，避免 Server AEC 時間戳殘留。
+  main\audio\audio_service.cc:1253:        if (type == kAudioTaskTypeEncodeToSendQueue &&
+  main\audio\audio_service.cc:1254:           url_music_active_.load()) {
+  main\audio\audio_service.cc:1255:              return;
+  main\audio\audio_service.cc:1256:        }
+  main\audio\audio_service.cc:1257:
+  main\audio\audio_service.cc:1258:        if (audio_encode_queue_.size() >= MAX_ENCODE_TASKS_IN_QUEUE) {
+  main\audio\audio_service.cc:1259:            audio_encode_queue_.pop_front();
+  main\audio\audio_service.cc:1329:
+  main\audio\audio_service.cc:1330:    AudioTask task;
+  main\audio\audio_service.cc:1331:    task.type = kAudioTaskTypePcmPlayback;
+  main\audio\audio_service.cc:1332:    task.pcm = std::move(pcm);
+  main\audio\audio_service.cc:1333:
+> main\audio\audio_service.cc:1334:    // 標記這段 PCM 來自 YouTube URL 音樂
+  main\audio\audio_service.cc:1335:    task.is_url_music = true;
+  main\audio\audio_service.cc:1336:    task.url_generation = url_playback_generation_.load();
+  main\audio\audio_service.cc:1337:
+  main\audio\audio_service.cc:1338:    if (!audio_playback_queue_.push_back(std::move(task))) {
+  main\audio\audio_service.cc:1339:        return false;
+  main\audio\audio_service.cc:1340:    }
+  main\audio\audio_service.cc:1341:
+  main\audio\audio_service.cc:1342:    playback_drained_notified_ = false;
+  main\audio\audio_service.h:101:    std::vector<int16_t> pcm;
+  main\audio\audio_service.h:102:    uint32_t timestamp = 0;
+  main\audio\audio_service.h:103:    uint32_t playback_id = 0;
+  main\audio\audio_service.h:104:    uint32_t media_position_ms = 0;
+  main\audio\audio_service.h:105:
+> main\audio\audio_service.h:106:    // YouTube URL 音樂專用識別
+  main\audio\audio_service.h:107:    bool is_url_music = false;
+  main\audio\audio_service.h:108:    uint32_t url_generation = 0;
+  main\audio\audio_service.h:109:};
+  main\audio\audio_service.h:110:
+  main\audio\audio_service.h:111:struct DebugStatistics {
+  main\audio\audio_service.h:112:    uint32_t input_count = 0;
+  main\audio\audio_service.h:113:    uint32_t decode_count = 0;
+  main\audio\audio_service.h:114:    uint32_t encode_count = 0;
+  main\audio\audio_service.h:130:    std::vector<std::string> GetWakeWords() const;
+  main\audio\audio_service.h:131:    bool IsVoiceDetected() const { return voice_detected_; }
+  main\audio\audio_service.h:132:    bool IsIdle();
+  main\audio\audio_service.h:133:    bool IsPlaybackIdle();
+  main\audio\audio_service.h:134:
+> main\audio\audio_service.h:135:    // 查詢 YouTube URL 音樂是否仍在播放
+  main\audio\audio_service.h:136:    bool IsUrlMusicActive() const {
+  main\audio\audio_service.h:137:        return url_music_active_.load();
+  main\audio\audio_service.h:138:    }
+  main\audio\audio_service.h:139:    bool IsWakeWordRunning() const {
+  main\audio\audio_service.h:140:        return xEventGroupGetBits(event_group_) & AS_EVENT_WAKE_WORD_RUNNING;
+  main\audio\audio_service.h:141:    }
+  main\audio\audio_service.h:142:    bool IsAudioProcessorRunning() const {
+  main\audio\audio_service.h:143:        return xEventGroupGetBits(event_group_) & AS_EVENT_AUDIO_PROCESSOR_RUNNING;
+  main\audio\audio_service.h:163:    bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+  main\audio\audio_service.h:164:    void ResetDecoder();
+  main\audio\audio_service.h:165:    void SetModelsList(srmodel_list_t* models_list);
+  main\audio\audio_service.h:166:
+  main\audio\audio_service.h:167:    // 在 audio_service.h 中添加
+> main\audio\audio_service.h:168:    void PlayUrl(const std::string& url);
+  main\audio\audio_service.h:169:private:
+  main\audio\audio_service.h:170:    AudioCodec* codec_ = nullptr;
+  main\audio\audio_service.h:171:    AudioServiceCallbacks callbacks_;
+  main\audio\audio_service.h:172:    std::unique_ptr<AudioEngine> audio_engine_;
+  main\audio\audio_service.h:173:    std::unique_ptr<AudioDebugger> audio_debugger_;
+  main\audio\audio_service.h:174:    void* opus_encoder_ = nullptr;
+  main\audio\audio_service.h:175:    void* opus_decoder_ = nullptr;
+  main\audio\audio_service.h:176:    std::mutex decoder_mutex_;
+  main\audio\audio_service.h:244:    // URL 音樂任務狀態管理
+  main\audio\audio_service.h:245:    std::atomic<uint32_t> url_playback_generation_{0};
+  main\audio\audio_service.h:246:    std::atomic<bool> url_task_active_{false};
+  main\audio\audio_service.h:247:    std::mutex url_task_mutex_;
+  main\audio\audio_service.h:248:
+> main\audio\audio_service.h:249:    // YouTube URL 音訊生命週期
+  main\audio\audio_service.h:250:    std::atomic<bool> url_stream_active_{false};
+  main\audio\audio_service.h:251:    std::atomic<bool> url_music_active_{false};
+  main\audio\audio_service.h:252:
+  main\audio\audio_service.h:253: 
+  main\audio\audio_service.h:254:
+  main\audio\audio_service.h:255:};
+  main\audio\audio_service.h:256:
+  main\audio\audio_service.h:257:#endif
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:129:        auto& mcp_server = McpServer::GetInstance();
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:130:
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:131:        static LampController lamp(LAMP_GPIO);
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:132:
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:133:        mcp_server.AddTool(
+> main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:134:            "self.audio.play_url",
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:135:            "Play an audio stream from a given URL on the device's speaker.",
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:136:            PropertyList({
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:137:                Property("url", kPropertyTypeString)
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:138:            }),
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:139:            [this](const PropertyList& properties) -> ReturnValue {
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:140:                std::string url = properties["url"].value<std::string>();
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:141:                ESP_LOGI(TAG, "Play URL received: %s", url.c_str());
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:142:                if (url.empty()) {
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:143:                    return false;
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:144:                }
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:145:                auto& audio_service = Application::GetInstance().GetAudioService();
+> main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:146:                audio_service.PlayUrl(url);
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:147:                return true;
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:148:            }
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:149:        );
+> main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:150:        ESP_LOGI(TAG, "MCP tool 'self.audio.play_url' registered.");
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:151:    }
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:152:
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:153:public:
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:154:    CompactWifiBoardLCD() :
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:155:        boot_button_(BOOT_BUTTON_GPIO) {
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:156:        InitializeSpi();
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:157:        InitializeLcdDisplay();
+  main\boards\bread-compact-wifi-lcd\compact_wifi_board_lcd.cc:158:        InitializeButtons();
+  main\application.cc:233:        }
+  main\application.cc:234:
+  main\application.cc:235:        if (bits & MAIN_EVENT_PLAYBACK_DRAINED) {
+  main\application.cc:236:            if (audio_service_.IsPlaybackIdle()) {
+  main\application.cc:237:                notify_player_.OnPlaybackDrained();
+> main\application.cc:238:                // MQTT 已關閉，而且 YouTube 播放佇列已完全清空
+> main\application.cc:239:                if (youtube_waiting_for_drain_.load() &&
+  main\application.cc:240:                    (!protocol_ || !protocol_->IsAudioChannelOpened())) {
+  main\application.cc:241:
+> main\application.cc:242:                    youtube_waiting_for_drain_.store(false);
+  main\application.cc:243:
+> main\application.cc:244:                    ESP_LOGI(TAG, "YouTube playback drained, restore WiFi LOW_POWER");
+  main\application.cc:245:                    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+  main\application.cc:246:                }
+  main\application.cc:247:            }
+  main\application.cc:248:            // Deferred listening start (auto mode): the playback queue has
+  main\application.cc:249:            // drained, so it is now safe to enable voice processing.
+  main\application.cc:250:            if (pending_listening_start_ && GetDeviceState() == kDeviceStateListening &&
+  main\application.cc:251:                audio_service_.IsPlaybackIdle()) {
+  main\application.cc:252:                pending_listening_start_ = false;
+  main\application.cc:616:    });
+  main\application.cc:617:
+  main\application.cc:618:    protocol_->OnAudioChannelClosed([this, &board]() {
+  main\application.cc:619:
+  main\application.cc:620:        // 先設定旗標，避免歌曲剛好播完時漏掉完成事件
+> main\application.cc:621:        youtube_waiting_for_drain_.store(true);
+  main\application.cc:622:
+  main\application.cc:623:        if (audio_service_.IsUrlMusicActive()) {
+> main\application.cc:624:            // YouTube 還在播放，維持 Wi-Fi 全速模式
+> main\application.cc:625:            ESP_LOGI(TAG, "YouTube still playing, keep WiFi PERFORMANCE");
+  main\application.cc:626:            board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+  main\application.cc:627:        } else {
+> main\application.cc:628:            // YouTube 已經播完，不必繼續維持全速
+> main\application.cc:629:            youtube_waiting_for_drain_.store(false);
+> main\application.cc:630:            ESP_LOGI(TAG, "YouTube already drained, restore WiFi LOW_POWER");
+  main\application.cc:631:            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+  main\application.cc:632:        }
+  main\application.cc:633:
+  main\application.cc:634:        Schedule([this]() {
+  main\application.cc:635:            auto display = Board::GetInstance().GetDisplay();
+  main\application.cc:636:            display->SetChatMessage("system", "");
+  main\application.cc:637:            SetDeviceState(kDeviceStateIdle);
+  main\application.cc:638:        });
+  main\application.h:157:    bool pending_startup_wake_word_hint_ = false;
+  main\application.h:158:    bool aborted_ = false;
+  main\application.h:159:    bool assets_version_checked_ = false;
+  main\application.h:160:    bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+  main\application.h:161:    bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+> main\application.h:162:    // MQTT 已關閉，等待 YouTube 音樂播放完成
+> main\application.h:163:    std::atomic<bool> youtube_waiting_for_drain_{false};
+  main\application.h:164:    int clock_ticks_ = 0;
+  main\application.h:165:    TaskHandle_t activation_task_handle_ = nullptr;
+  main\application.h:166:
+  main\application.h:167:
+  main\application.h:168:    // Event handlers
+  main\application.h:169:    void HandleStateChangedEvent();
+  main\application.h:170:    void HandleToggleChatEvent();
+  main\application.h:171:    void HandleStartListeningEvent();
+
+
+
+==================================================
+# 3. application.h (第 111 ~ 200 行)
+==================================================
+     * Sends MAIN_EVENT_STOP_LISTENING to be handled in Run()
+     */
+    void StopListening();
+
+    void Reboot();
+    void WakeWordInvoke(const std::string& wake_word);
+    bool UpgradeFirmware(const std::string& url, const std::string& version = "");
+    bool CanEnterSleepMode();
+    void SendMcpMessage(const std::string& payload);
+    void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
+    void SetAecMode(AecMode mode);
+    AecMode GetAecMode() const { return aec_mode_; }
+    void PlaySound(const std::string_view& sound);
+    AudioService& GetAudioService() { return audio_service_; }
+    
+    /**
+     * Reset protocol resources (thread-safe)
+     * Can be called from any task to release resources allocated after network connected
+     * This includes closing audio channel, resetting protocol and ota objects
+     */
+    void ResetProtocol();
+
+private:
+    Application();
+    ~Application();
+
+    std::mutex mutex_;
+    std::deque<std::function<void()>> main_tasks_;
+    std::unique_ptr<Protocol> protocol_;
+    EventGroupHandle_t event_group_ = nullptr;
+    esp_timer_handle_t clock_timer_handle_ = nullptr;
+    esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+    DeviceStateMachine state_machine_;
+    ListeningMode listening_mode_ = kListeningModeAutoStop;
+    AecMode aec_mode_ = kAecOff;
+    std::string last_error_message_;
+    std::string startup_wake_word_hint_message_;
+    AudioService audio_service_;
+    NotifyPlayer notify_player_;
+    uint32_t notification_playback_id_ = 0;
+    std::unique_ptr<Ota> ota_;
+
+    std::function<void(const std::string&)> mcp_broadcast_callback_;
+
+    bool has_server_time_ = false;
+    bool startup_completed_ = false;
+    bool pending_startup_wake_word_hint_ = false;
+    bool aborted_ = false;
+    bool assets_version_checked_ = false;
+    bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+    bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+    // MQTT 撌脤???蝑? YouTube ?單??剜摰?
+    std::atomic<bool> youtube_waiting_for_drain_{false};
+    int clock_ticks_ = 0;
+    TaskHandle_t activation_task_handle_ = nullptr;
+
+
+    // Event handlers
+    void HandleStateChangedEvent();
+    void HandleToggleChatEvent();
+    void HandleStartListeningEvent();
+    void HandleStopListeningEvent();
+    void HandleNetworkConnectedEvent();
+    void HandleNetworkDisconnectedEvent();
+    void HandleActivationDoneEvent();
+    void HandleWakeWordDetectedEvent();
+    void ContinueOpenAudioChannel(ListeningMode mode);
+    void BeginWakeWordInvoke(const std::string& wake_word);
+    void ContinueWakeWordInvoke(const std::string& wake_word);
+    void StartListeningAudio();
+    void ConfigureWakeWordForListening();
+    void ShowStartupWakeWordHint();
+    void HideStartupWakeWordHint();
+    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
+    void StopNotification();
+    void HandleNotificationFinished(uint32_t playback_id, bool success);
+
+    // Activation task (runs in background)
+    void ActivationTask();
+
+    // Helper methods
+    void CheckAssetsVersion();
+    void CheckNewVersion();
+    void InitializeProtocol();
+    void ShowActivationCode(const std::string& code, const std::string& message);
+    void SetListeningMode(ListeningMode mode);
+    ListeningMode GetDefaultListeningMode() const;
+    
+    // State change handler called by state machine
+    void OnStateChanged(DeviceState old_state, DeviceState new_state);

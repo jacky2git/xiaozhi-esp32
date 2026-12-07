@@ -1,4 +1,4 @@
-#ifndef AUDIO_SERVICE_H
+﻿#ifndef AUDIO_SERVICE_H
 #define AUDIO_SERVICE_H
 
 #include <atomic>
@@ -165,7 +165,7 @@ public:
     void SetModelsList(srmodel_list_t* models_list);
 
     // 在 audio_service.h 中添加
-    void PlayUrl(const std::string& url);
+    bool PlayUrl(const std::string& url);
 private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;

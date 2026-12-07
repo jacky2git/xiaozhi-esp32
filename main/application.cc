@@ -690,7 +690,31 @@ void Application::InitializeProtocol() {
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+
+                    // YouTube 播放確認語音已經結束
+                    if (youtube_play_reply_pending_.exchange(false)) {
+
+                        ESP_LOGI(TAG,
+                            "YouTube play reply finished, closing conversation");
+
+                        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+
+                            // 關閉 MQTT 音訊通道
+                            // OnAudioChannelClosed 會接手原本的 Idle 與 WiFi 處理
+                            protocol_->CloseAudioChannel();
+
+                        } else {
+
+                            // 通道已經關閉，直接回到待機
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+
+                        return;
+                    }
+
+                    // 一般對話維持原本行為
                     if (GetDeviceState() == kDeviceStateSpeaking) {
+
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
                         } else {

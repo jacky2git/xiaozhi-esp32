@@ -136,16 +136,31 @@ private:
             PropertyList({
                 Property("url", kPropertyTypeString)
             }),
-            [this](const PropertyList& properties) -> ReturnValue {
+           [this](const PropertyList& properties) -> ReturnValue {
                 std::string url = properties["url"].value<std::string>();
+
                 ESP_LOGI(TAG, "Play URL received: %s", url.c_str());
+
                 if (url.empty()) {
+                    ESP_LOGW(TAG, "Empty URL, reject playback");
+                 return false;
+                }
+
+                auto& app = Application::GetInstance();
+                auto& audio_service = app.GetAudioService();
+
+                // 確認 URL 解碼工作確實建立成功
+                if (!audio_service.PlayUrl(url)) {
+                    ESP_LOGE(TAG, "PlayUrl failed, reject MCP request");
                     return false;
                 }
-                auto& audio_service = Application::GetInstance().GetAudioService();
-                audio_service.PlayUrl(url);
+
+                // 標記這次播放的確認語音需要結束對話
+                app.MarkYoutubePlayReplyPending();
+
+                ESP_LOGI(TAG, "YouTube play reply pending");
                 return true;
-            }
+                }
         );
         ESP_LOGI(TAG, "MCP tool 'self.audio.play_url' registered.");
     }

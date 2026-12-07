@@ -122,6 +122,10 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+
+    void MarkYoutubePlayReplyPending() {
+        youtube_play_reply_pending_.store(true);
+    }
     
     /**
      * Reset protocol resources (thread-safe)
@@ -161,6 +165,8 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     // MQTT 已關閉，等待 YouTube 音樂播放完成
     std::atomic<bool> youtube_waiting_for_drain_{false};
+    // YouTube 播放確認語音結束後，自動關閉 MQTT 對話
+    std::atomic<bool> youtube_play_reply_pending_{false};
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 

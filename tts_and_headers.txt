@@ -1,0 +1,210 @@
+﻿==================================================
+# 1. AudioService::PlayUrl 宣告及周邊內容
+==================================================
+
+  main\audio\audio_service.h:115:    uint32_t playback_count = 0;
+  main\audio\audio_service.h:116:    uint32_t encode_drop_count = 0;
+  main\audio\audio_service.h:117:};
+  main\audio\audio_service.h:118:
+  main\audio\audio_service.h:119:class AudioService {
+> main\audio\audio_service.h:120:public:
+  main\audio\audio_service.h:121:    AudioService();
+  main\audio\audio_service.h:122:    ~AudioService();
+  main\audio\audio_service.h:123:
+  main\audio\audio_service.h:124:    void Initialize(AudioCodec* codec);
+  main\audio\audio_service.h:125:    void Start();
+  main\audio\audio_service.h:126:    void Stop();
+  main\audio\audio_service.h:127:    void EncodeWakeWord();
+  main\audio\audio_service.h:128:    std::unique_ptr<AudioStreamPacket> PopWakeWordPacket();
+  main\audio\audio_service.h:163:    bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
+  main\audio\audio_service.h:164:    void ResetDecoder();
+  main\audio\audio_service.h:165:    void SetModelsList(srmodel_list_t* models_list);
+  main\audio\audio_service.h:166:
+  main\audio\audio_service.h:167:    // 在 audio_service.h 中添加
+> main\audio\audio_service.h:168:    void PlayUrl(const std::string& url);
+> main\audio\audio_service.h:169:private:
+  main\audio\audio_service.h:170:    AudioCodec* codec_ = nullptr;
+  main\audio\audio_service.h:171:    AudioServiceCallbacks callbacks_;
+  main\audio\audio_service.h:172:    std::unique_ptr<AudioEngine> audio_engine_;
+  main\audio\audio_service.h:173:    std::unique_ptr<AudioDebugger> audio_debugger_;
+  main\audio\audio_service.h:174:    void* opus_encoder_ = nullptr;
+  main\audio\audio_service.h:175:    void* opus_decoder_ = nullptr;
+  main\audio\audio_service.h:176:    std::mutex decoder_mutex_;
+  main\audio\audio_service.h:177:    std::mutex input_resampler_mutex_;
+
+
+
+==================================================
+# 2. Application 類別的公開方法及成員宣告
+==================================================
+
+  main\application.h:46:    kAecOnDeviceSide,
+  main\application.h:47:    kAecOnServerSide,
+  main\application.h:48:};
+  main\application.h:49:
+  main\application.h:50:class Application {
+> main\application.h:51:public:
+  main\application.h:52:    static Application& GetInstance() {
+  main\application.h:53:        static Application instance;
+  main\application.h:54:        return instance;
+  main\application.h:55:    }
+  main\application.h:56:    // Delete copy constructor and assignment operator
+  main\application.h:57:    Application(const Application&) = delete;
+  main\application.h:58:    Application& operator=(const Application&) = delete;
+  main\application.h:59:
+  main\application.h:60:    /**
+  main\application.h:61:     * Initialize the application
+  main\application.h:62:     * This sets up display, audio, network callbacks, etc.
+  main\application.h:63:     * Network connection starts asynchronously.
+  main\application.h:76:    
+  main\application.h:77:    /**
+  main\application.h:78:     * Request state transition
+  main\application.h:79:     * Returns true if transition was successful
+  main\application.h:80:     */
+> main\application.h:81:    bool SetDeviceState(DeviceState state);
+  main\application.h:82:
+  main\application.h:83:    /**
+  main\application.h:84:     * Schedule a callback to be executed in the main task
+  main\application.h:85:     */
+  main\application.h:86:    void Schedule(std::function<void()>&& callback);
+  main\application.h:87:    void NotifyProtocolPending() { xEventGroupSetBits(event_group_, MAIN_EVENT_PROTOCOL_PENDING); }
+  main\application.h:88:
+  main\application.h:89:    /**
+  main\application.h:90:     * Alert with status, message, emotion and optional sound
+  main\application.h:91:     */
+  main\application.h:92:    void Alert(const char* status, const char* message, const char* emotion = "", const std::string_view& sound = "");
+  main\application.h:93:    void DismissAlert();
+  main\application.h:96:
+  main\application.h:97:    /**
+  main\application.h:98:     * Toggle chat state (event-based, thread-safe)
+  main\application.h:99:     * Sends MAIN_EVENT_TOGGLE_CHAT to be handled in Run()
+  main\application.h:100:     */
+> main\application.h:101:    void ToggleChatState();
+  main\application.h:102:
+  main\application.h:103:    /**
+  main\application.h:104:     * Start listening (event-based, thread-safe)
+  main\application.h:105:     * Sends MAIN_EVENT_START_LISTENING to be handled in Run()
+  main\application.h:106:     */
+  main\application.h:107:    void StartListening();
+  main\application.h:108:
+  main\application.h:109:    /**
+  main\application.h:110:     * Stop listening (event-based, thread-safe)
+  main\application.h:111:     * Sends MAIN_EVENT_STOP_LISTENING to be handled in Run()
+  main\application.h:112:     */
+  main\application.h:113:    void StopListening();
+  main\application.h:119:    void SendMcpMessage(const std::string& payload);
+  main\application.h:120:    void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
+  main\application.h:121:    void SetAecMode(AecMode mode);
+  main\application.h:122:    AecMode GetAecMode() const { return aec_mode_; }
+  main\application.h:123:    void PlaySound(const std::string_view& sound);
+> main\application.h:124:    AudioService& GetAudioService() { return audio_service_; }
+  main\application.h:125:    
+  main\application.h:126:    /**
+  main\application.h:127:     * Reset protocol resources (thread-safe)
+  main\application.h:128:     * Can be called from any task to release resources allocated after network connected
+  main\application.h:129:     * This includes closing audio channel, resetting protocol and ota objects
+  main\application.h:130:     */
+  main\application.h:131:    void ResetProtocol();
+  main\application.h:132:
+> main\application.h:133:private:
+  main\application.h:134:    Application();
+  main\application.h:135:    ~Application();
+  main\application.h:136:
+  main\application.h:137:    std::mutex mutex_;
+  main\application.h:138:    std::deque<std::function<void()>> main_tasks_;
+  main\application.h:139:    std::unique_ptr<Protocol> protocol_;
+  main\application.h:140:    EventGroupHandle_t event_group_ = nullptr;
+  main\application.h:141:    esp_timer_handle_t clock_timer_handle_ = nullptr;
+  main\application.h:142:    esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+  main\application.h:143:    DeviceStateMachine state_machine_;
+  main\application.h:144:    ListeningMode listening_mode_ = kListeningModeAutoStop;
+  main\application.h:145:    AecMode aec_mode_ = kAecOff;
+  main\application.h:158:    bool aborted_ = false;
+  main\application.h:159:    bool assets_version_checked_ = false;
+  main\application.h:160:    bool play_popup_on_listening_ = false;  // Flag to play popup sound after state changes to listening
+  main\application.h:161:    bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+  main\application.h:162:    // MQTT 已關閉，等待 YouTube 音樂播放完成
+> main\application.h:163:    std::atomic<bool> youtube_waiting_for_drain_{false};
+  main\application.h:164:    int clock_ticks_ = 0;
+  main\application.h:165:    TaskHandle_t activation_task_handle_ = nullptr;
+  main\application.h:166:
+  main\application.h:167:
+  main\application.h:168:    // Event handlers
+  main\application.h:169:    void HandleStateChangedEvent();
+  main\application.h:170:    void HandleToggleChatEvent();
+  main\application.h:171:    void HandleStartListeningEvent();
+  main\application.h:172:    void HandleStopListeningEvent();
+  main\application.h:173:    void HandleNetworkConnectedEvent();
+  main\application.h:174:    void HandleNetworkDisconnectedEvent();
+  main\application.h:175:    void HandleActivationDoneEvent();
+  main\application.h:200:    void OnStateChanged(DeviceState old_state, DeviceState new_state);
+  main\application.h:201:};
+  main\application.h:202:
+  main\application.h:203:
+  main\application.h:204:class TaskPriorityReset {
+> main\application.h:205:public:
+  main\application.h:206:    TaskPriorityReset(BaseType_t priority) {
+  main\application.h:207:        original_priority_ = uxTaskPriorityGet(NULL);
+  main\application.h:208:        vTaskPrioritySet(NULL, priority);
+  main\application.h:209:    }
+  main\application.h:210:    ~TaskPriorityReset() {
+  main\application.h:211:        vTaskPrioritySet(NULL, original_priority_);
+  main\application.h:212:    }
+  main\application.h:213:
+> main\application.h:214:private:
+  main\application.h:215:    BaseType_t original_priority_;
+  main\application.h:216:};
+  main\application.h:217:
+  main\application.h:218:#endif // _APPLICATION_H_
+
+
+
+==================================================
+# 3. application.cc 的 TTS stop 完整區段
+==================================================
+
+  main\application.cc:679:                StartNotification(std::move(url), std::move(subtitles));
+  main\application.cc:680:            });
+  main\application.cc:681:        } else if (strcmp(type->valuestring, "tts") == 0) {
+  main\application.cc:682:            auto state = cJSON_GetObjectItem(root, "state");
+  main\application.cc:683:            if (!cJSON_IsString(state)) {
+  main\application.cc:684:                return;
+  main\application.cc:685:            }
+  main\application.cc:686:            if (strcmp(state->valuestring, "start") == 0) {
+  main\application.cc:687:                Schedule([this]() {
+  main\application.cc:688:                    aborted_ = false;
+  main\application.cc:689:                    SetDeviceState(kDeviceStateSpeaking);
+  main\application.cc:690:                });
+> main\application.cc:691:            } else if (strcmp(state->valuestring, "stop") == 0) {
+  main\application.cc:692:                Schedule([this]() {
+  main\application.cc:693:                    if (GetDeviceState() == kDeviceStateSpeaking) {
+  main\application.cc:694:                        if (listening_mode_ == kListeningModeManualStop) {
+  main\application.cc:695:                            SetDeviceState(kDeviceStateIdle);
+  main\application.cc:696:                        } else {
+  main\application.cc:697:                            SetDeviceState(kDeviceStateListening);
+  main\application.cc:698:                        }
+  main\application.cc:699:                    }
+  main\application.cc:700:                });
+  main\application.cc:701:            } else if (strcmp(state->valuestring, "sentence_start") == 0) {
+  main\application.cc:702:                auto text = cJSON_GetObjectItem(root, "text");
+  main\application.cc:703:                if (cJSON_IsString(text)) {
+  main\application.cc:704:                    std::vector<TextGlyph> glyphs;
+  main\application.cc:705:                    uint8_t bpp = 0;
+  main\application.cc:706:                    if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
+  main\application.cc:707:                        glyphs.clear();
+  main\application.cc:708:                    }
+  main\application.cc:709:                    ESP_LOGI(TAG, "<< %s", text->valuestring);
+  main\application.cc:710:                    Schedule([display, message = std::string(text->valuestring),
+  main\application.cc:711:                              glyphs = std::move(glyphs), bpp]() {
+  main\application.cc:712:                        display->AddTextGlyphs(glyphs, bpp);
+  main\application.cc:713:                        display->SetChatMessage("assistant", message.c_str());
+  main\application.cc:714:                    });
+  main\application.cc:715:                }
+  main\application.cc:716:            }
+  main\application.cc:717:        } else if (strcmp(type->valuestring, "stt") == 0) {
+  main\application.cc:718:            auto text = cJSON_GetObjectItem(root, "text");
+  main\application.cc:719:            if (cJSON_IsString(text)) {
+  main\application.cc:720:                std::vector<TextGlyph> glyphs;
+  main\application.cc:721:                uint8_t bpp = 0;
+
+
