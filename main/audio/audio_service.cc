@@ -1,8 +1,10 @@
 ﻿// audio_service.cc 顶部
 
 #include "audio_service.h"
+#include "esp_heap_caps.h"
 #include <esp_log.h>
 #include <cstring>
+#include <algorithm>
 #include <atomic>
 
 // ★ 方案 B 新增头文件
@@ -420,6 +422,12 @@ void AudioService::ResumeUrl() {
 void AudioService::UrlDecodeTask(std::string url) {
     ESP_LOGI(TAG, "UrlDecodeTask started: %s", url.c_str());
 
+    ESP_LOGI(TAG,
+    "Audio memory: PSRAM free=%u KB, largest=%u KB, internal free=%u KB",
+    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
+    (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
+    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+
     // 統一處理 URL 任務結束
     auto finish_stream = [this]() {
         bool notify_drained = false;
@@ -441,55 +449,162 @@ void AudioService::UrlDecodeTask(std::string url) {
         }
     };
 
-    // ---- 1. 打开 HTTP 流 ----
-    esp_http_client_config_t http_cfg = {};
-    http_cfg.url = url.c_str();
-    http_cfg.buffer_size = 8192;
-    http_cfg.timeout_ms = 10000;
-    http_cfg.disable_auto_redirect = false;
-
-    esp_http_client_handle_t client = esp_http_client_init(&http_cfg);
-    if (client == nullptr) {
-        ESP_LOGE(TAG, "HTTP client init failed");
+    // ---- 1. HTTP 接收端：獨立任務寫入 PSRAM MP3 ring buffer ----
+    struct UrlMp3Buffer {
+        AudioService* owner = nullptr;
+        std::string url;
+        uint8_t* data = nullptr;
+        size_t capacity = 768 * 1024;
+        size_t read_pos = 0;
+        size_t write_pos = 0;
+        size_t used = 0;
+        bool producer_done = false;
+        bool producer_error = false;
+        std::mutex mutex;
+        std::condition_variable cv;
+    } stream;
+    stream.owner = this;
+    stream.url = std::move(url);
+    stream.data = static_cast<uint8_t*>(heap_caps_malloc(
+        stream.capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (stream.data == nullptr) {
+        ESP_LOGE(TAG, "Failed to allocate %u KB PSRAM MP3 ring buffer",
+                 static_cast<unsigned>(stream.capacity / 1024));
         finish_stream();
         return;
     }
 
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
-        esp_http_client_cleanup(client);
+    // HTTP task never touches the decoder or PCM queues. If the ring is full,
+    // it waits (back-pressure) instead of overwriting unread MP3 bytes.
+    BaseType_t producer_created = xTaskCreate(
+        [](void* arg) {
+            auto* ctx = static_cast<UrlMp3Buffer*>(arg);
+            auto signal_done = [ctx](bool failed) {
+                {
+                    std::lock_guard<std::mutex> lock(ctx->mutex);
+                    ctx->producer_error = failed;
+                    ctx->producer_done = true;
+                }
+                ctx->cv.notify_all();
+            };
+
+            esp_http_client_config_t cfg = {};
+            cfg.url = ctx->url.c_str();
+            cfg.buffer_size = 8192;
+            cfg.timeout_ms = 15000;
+            cfg.disable_auto_redirect = false;
+            esp_http_client_handle_t client = esp_http_client_init(&cfg);
+            if (client == nullptr) {
+                ESP_LOGE(TAG, "HTTP client init failed");
+                signal_done(true);
+                vTaskDelete(nullptr);
+                return;
+            }
+
+            bool failed = false;
+            esp_err_t err = esp_http_client_open(client, 0);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "HTTP open failed: %s", esp_err_to_name(err));
+                failed = true;
+            } else {
+                int64_t content_length = esp_http_client_fetch_headers(client);
+                if (content_length < 0) {
+                    ESP_LOGE(TAG, "HTTP fetch headers failed: %lld",
+                             static_cast<long long>(content_length));
+                    failed = true;
+                } else {
+                    const int status = esp_http_client_get_status_code(client);
+                    ESP_LOGI(TAG, "HTTP response ready: status=%d, content_length=%lld",
+                             status, static_cast<long long>(content_length));
+                    if (status < 200 || status >= 300) {
+                        ESP_LOGE(TAG, "HTTP server returned status: %d", status);
+                        failed = true;
+                    }
+                }
+            }
+
+            // Keep the HTTP read buffer off the FreeRTOS task stack.
+            // A 4 KB local array exceeds this project's 1536-byte frame limit.
+            constexpr size_t kHttpChunkSize = 4096;
+            uint8_t* chunk = static_cast<uint8_t*>(
+                heap_caps_malloc(kHttpChunkSize, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+            if (chunk == nullptr) {
+                ESP_LOGE(TAG, "Failed to allocate HTTP receive chunk buffer");
+                failed = true;
+            }
+
+            while (!failed && !ctx->owner->url_playback_abort_.load() &&
+                   !ctx->owner->service_stopped_.load()) {
+                int n = esp_http_client_read(client,
+                    reinterpret_cast<char*>(chunk), kHttpChunkSize);
+                if (n == -ESP_ERR_HTTP_EAGAIN) {
+                    continue;
+                }
+                if (n == 0) {
+                    if (!esp_http_client_is_complete_data_received(client)) {
+                        ESP_LOGW(TAG, "HTTP stream ended before response completed");
+                        failed = true;
+                    } else {
+                        ESP_LOGI(TAG, "HTTP stream received EOS");
+                    }
+                    break;
+                }
+                if (n < 0) {
+                    ESP_LOGE(TAG, "HTTP read failed: %d", n);
+                    failed = true;
+                    break;
+                }
+
+                size_t offset = 0;
+                while (offset < static_cast<size_t>(n) &&
+                       !ctx->owner->url_playback_abort_.load() &&
+                       !ctx->owner->service_stopped_.load()) {
+                    std::unique_lock<std::mutex> lock(ctx->mutex);
+                    ctx->cv.wait_for(lock, std::chrono::milliseconds(100), [&]() {
+                        return ctx->used < ctx->capacity ||
+                               ctx->owner->url_playback_abort_.load() ||
+                               ctx->owner->service_stopped_.load();
+                    });
+                    if (ctx->owner->url_playback_abort_.load() ||
+                        ctx->owner->service_stopped_.load()) {
+                        break;
+                    }
+                    size_t free_space = ctx->capacity - ctx->used;
+                    size_t contiguous = ctx->capacity - ctx->write_pos;
+                    size_t copy_len = std::min({static_cast<size_t>(n) - offset,
+                                                free_space, contiguous});
+                    if (copy_len == 0) continue;
+                    memcpy(ctx->data + ctx->write_pos, chunk + offset, copy_len);
+                    ctx->write_pos = (ctx->write_pos + copy_len) % ctx->capacity;
+                    ctx->used += copy_len;
+                    offset += copy_len;
+                    lock.unlock();
+                    ctx->cv.notify_all();
+                }
+            }
+
+            if (client != nullptr) {
+                esp_http_client_close(client);
+                esp_http_client_cleanup(client);
+            }
+            if (chunk != nullptr) {
+                heap_caps_free(chunk);
+                chunk = nullptr;
+            }
+            signal_done(failed);
+            vTaskDelete(nullptr);
+        },
+        "url_http_rx", 6144, &stream, 4, nullptr);
+
+    if (producer_created != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create HTTP receive task");
+        heap_caps_free(stream.data);
+        stream.data = nullptr;
         finish_stream();
         return;
     }
 
-    // YouTube MCP 可能需要較長時間才開始轉送音訊；
-    // fetch_headers 的負數代表 HTTP 錯誤，不能當成 Content-Length 繼續解碼。
-    int64_t content_length = esp_http_client_fetch_headers(client);
-    if (content_length < 0) {
-        const esp_err_t header_err = static_cast<esp_err_t>(-content_length);
-        ESP_LOGE(TAG,
-                 "HTTP fetch headers failed: result=%lld, err=%s",
-                 static_cast<long long>(content_length),
-                 esp_err_to_name(header_err));
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        finish_stream();
-        return;
-    }
-
-    const int http_status = esp_http_client_get_status_code(client);
-    ESP_LOGI(TAG, "HTTP response ready: status=%d, content_length=%lld",
-             http_status, static_cast<long long>(content_length));
-    if (http_status < 200 || http_status >= 300) {
-        ESP_LOGE(TAG, "HTTP server returned unsuccessful status: %d", http_status);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
-        finish_stream();
-        return;
-    }
-
-        // ---- 2. 打开 Simple Decoder（MP3）----
+    // ---- 2. 打开 Simple Decoder（MP3）----
     esp_audio_simple_dec_cfg_t dec_cfg = {};
     dec_cfg.dec_type = ESP_AUDIO_SIMPLE_DEC_TYPE_MP3;  // 字段名是 dec_type
     // dec_cfg.dec_cfg 和 cfg_size 保持默认即可
@@ -498,8 +613,16 @@ void AudioService::UrlDecodeTask(std::string url) {
     esp_audio_err_t dec_err = esp_audio_simple_dec_open(&dec_cfg, &simple_dec);
     if (dec_err != ESP_AUDIO_ERR_OK || simple_dec == nullptr) {
         ESP_LOGE(TAG, "Simple decoder open failed: 0x%x", dec_err);
-        esp_http_client_close(client);
-        esp_http_client_cleanup(client);
+        url_playback_abort_.store(true);
+        stream.cv.notify_all();
+        {
+            std::unique_lock<std::mutex> lock(stream.mutex);
+            while (!stream.producer_done) {
+                stream.cv.wait_for(lock, std::chrono::milliseconds(100));
+            }
+        }
+        heap_caps_free(stream.data);
+        stream.data = nullptr;
         finish_stream();
         return;
     }
@@ -508,6 +631,10 @@ void AudioService::UrlDecodeTask(std::string url) {
     constexpr size_t kPcmMaxSamples = 1152 * 2;
     std::vector<int16_t> pcm_raw(kPcmMaxSamples);
     std::vector<uint8_t> read_buf(4096);
+    // Keep one block pending so the final MP3 block can be marked EOS even
+    // when the producer reaches HTTP EOF just after the consumer read it.
+    std::vector<uint8_t> pending_buf(4096);
+    size_t pending_len = 0;
 
     void* url_resampler = nullptr;
     int url_resampler_src_rate = 0;
@@ -520,36 +647,70 @@ void AudioService::UrlDecodeTask(std::string url) {
             break;
         }
 
-        int read_len = esp_http_client_read(client,reinterpret_cast<char*>(read_buf.data()),read_buf.size());
-        // HTTP 暫時沒有資料：不是串流結束，繼續等待
-        if (read_len == -ESP_ERR_HTTP_EAGAIN) {
-            ESP_LOGD(TAG, "HTTP read timeout, waiting for more data");
+        // 從 ring buffer 取資料；暫停時只停解碼端，HTTP 接收端繼續預載。
+        size_t read_len = 0;
+        bool source_eos = false;
+        bool source_error = false;
+        {
+            std::unique_lock<std::mutex> lock(stream.mutex);
+            stream.cv.wait_for(lock, std::chrono::milliseconds(100), [&]() {
+                return stream.used > 0 || stream.producer_done ||
+                       url_playback_abort_.load() || service_stopped_.load();
+            });
+            if (stream.used > 0) {
+                size_t contiguous = stream.capacity - stream.read_pos;
+                read_len = std::min({read_buf.size(), stream.used, contiguous});
+                memcpy(read_buf.data(), stream.data + stream.read_pos, read_len);
+                stream.read_pos = (stream.read_pos + read_len) % stream.capacity;
+                stream.used -= read_len;
+            }
+            source_eos = stream.producer_done && stream.used == 0;
+            source_error = stream.producer_done && stream.producer_error;
+        }
+        stream.cv.notify_all();
+
+        // Decode the previous block only after a newer block arrives (or
+        // HTTP EOS is known). This preserves a stable input buffer and lets
+        // the actual final block carry raw.eos=true without a zero-length
+        // decoder call.
+        size_t decode_len = 0;
+        bool decode_eos = false;
+        uint8_t* decode_buffer = nullptr;
+        if (read_len > 0) {
+            if (pending_len > 0) {
+                // Swap buffers: read_buf now owns the previous pending block,
+                // while pending_buf retains the newly received block.
+                pending_buf.swap(read_buf);
+                decode_len = pending_len;
+                decode_buffer = read_buf.data();
+                pending_len = read_len;
+            } else {
+                pending_buf.swap(read_buf);
+                pending_len = read_len;
+                continue;
+            }
+        } else if (source_eos) {
+            if (pending_len > 0) {
+                decode_len = pending_len;
+                decode_eos = true;
+                decode_buffer = pending_buf.data();
+                pending_len = 0;
+                ESP_LOGI(TAG, "MP3 ring buffer drained; final block carries EOS");
+            } else {
+                if (source_error) {
+                    ESP_LOGE(TAG, "HTTP producer reported an error");
+                    decode_failed = true;
+                }
+                break;
+            }
+        } else {
             continue;
         }
 
-        // HTTP 正常結束
-        if (read_len == 0) {
-            if (esp_http_client_is_complete_data_received(client)) {
-                ESP_LOGI(TAG, "HTTP stream ended normally");
-            } else {
-                ESP_LOGW(TAG, "HTTP stream ended before response completed");
-                decode_failed = true;
-            }
-            break;
-        }
-
-// 其他負數才是真正的讀取錯誤
-
-if (read_len < 0) {
-    ESP_LOGE(TAG, "HTTP read failed: %d", read_len);
-    decode_failed = true;
-    break;
-}
-
         esp_audio_simple_dec_raw_t raw = {};
-        raw.buffer = read_buf.data();
-        raw.len = static_cast<uint32_t>(read_len);
-        raw.eos = esp_http_client_is_complete_data_received(client);
+        raw.buffer = decode_buffer;
+        raw.len = static_cast<uint32_t>(decode_len);
+        raw.eos = decode_eos;
         raw.consumed = 0;
 
         if (raw.eos) {
@@ -765,13 +926,30 @@ if (read_len < 0) {
     }
     
 }   // ← 關閉 HTTP 讀取 while 迴圈
-    // ---- 5. 清理 ----
+    // ---- 5. 清理：要求 HTTP producer 結束後才釋放共享 ring buffer ----
+    if (decode_failed) {
+        url_playback_abort_.store(true);
+    }
+    stream.cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(stream.mutex);
+        while (!stream.producer_done) {
+            stream.cv.wait_for(lock, std::chrono::milliseconds(100));
+        }
+    }
+    stream.cv.notify_all();
     if (url_resampler != nullptr) {
         esp_ae_rate_cvt_close(url_resampler);
     }
     esp_audio_simple_dec_close(simple_dec);
-    esp_http_client_close(client);
-    esp_http_client_cleanup(client);
+    heap_caps_free(stream.data);
+    stream.data = nullptr;
+
+    ESP_LOGI(TAG,
+    "Audio memory: PSRAM free=%u KB, largest=%u KB, internal free=%u KB",
+    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
+    (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
+    (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
     ESP_LOGI(TAG, "UrlDecodeTask stopped");
     finish_stream();
@@ -1502,33 +1680,10 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
 
     // Keep decoded URL PCM in the URL-only queue while paused. HTTP/MP3 state
     // remains owned by UrlDecodeTask and is resumed without restarting it.
-    while (url_playback_paused_.load() && !service_stopped_.load() &&
-           !url_playback_abort_.load() && url_generation == url_playback_generation_.load()) {
-        url_decoder_paused_ = true;
-        audio_queue_cv_.notify_all();
-        if (callbacks_.on_playback_activity_changed) {
-            callbacks_.on_playback_activity_changed();
-        }
-        audio_queue_cv_.wait(lock, [this, url_generation]() {
-            return !url_playback_paused_.load() || service_stopped_.load() ||
-                   url_playback_abort_.load() ||
-                   url_generation != url_playback_generation_.load();
-        });
-    }
-    url_decoder_paused_ = false;
-
-    while (url_playback_queue_.full()) {
-        if (!wait) {
-            return false;
-        }
-        audio_queue_cv_.wait(lock, [this, url_generation]() {
-            return service_stopped_.load() || url_playback_abort_.load() ||
-                   url_playback_paused_.load() ||
-                   url_generation != url_playback_generation_.load() ||
-                   !url_playback_queue_.full();
-        });
-        while (url_playback_paused_.load() && !service_stopped_.load() &&
-               !url_playback_abort_.load() && url_generation == url_playback_generation_.load()) {
+    // Use one wait loop for both pause handling and queue backpressure.
+    while (!service_stopped_.load() && !url_playback_abort_.load() &&
+           url_generation == url_playback_generation_.load()) {
+        if (url_playback_paused_.load()) {
             url_decoder_paused_ = true;
             audio_queue_cv_.notify_all();
             if (callbacks_.on_playback_activity_changed) {
@@ -1539,9 +1694,25 @@ bool AudioService::PlayPcm(std::vector<int16_t>&& pcm, int sample_rate, bool wai
                        url_playback_abort_.load() ||
                        url_generation != url_playback_generation_.load();
             });
+            continue;
         }
+
         url_decoder_paused_ = false;
+        if (!url_playback_queue_.full()) {
+            break;
+        }
+        if (!wait) {
+            return false;
+        }
+
+        audio_queue_cv_.wait(lock, [this, url_generation]() {
+            return service_stopped_.load() || url_playback_abort_.load() ||
+                   url_playback_paused_.load() ||
+                   url_generation != url_playback_generation_.load() ||
+                   !url_playback_queue_.full();
+        });
     }
+    url_decoder_paused_ = false;
 
     if (service_stopped_.load() || url_playback_abort_.load() ||
         url_generation != url_playback_generation_.load() || !url_stream_active_.load()) {

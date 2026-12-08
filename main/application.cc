@@ -13,6 +13,8 @@
 #include "websocket_protocol.h"
 
 #include <driver/gpio.h>
+#include "esp_psram.h"
+#include "esp_heap_caps.h"
 #include <esp_log.h>
 #include <arpa/inet.h>
 #include <cJSON.h>
@@ -22,8 +24,41 @@
 
 #define TAG "Application"
 
+
+
+void PrintPsramInfo()
+{
+    size_t psram_size = esp_psram_get_size();
+
+    size_t total = heap_caps_get_total_size(
+        MALLOC_CAP_SPIRAM
+    );
+
+    size_t free = heap_caps_get_free_size(
+        MALLOC_CAP_SPIRAM
+    );
+
+    size_t largest = heap_caps_get_largest_free_block(
+        MALLOC_CAP_SPIRAM
+    );
+
+    ESP_LOGI(TAG, "Physical PSRAM: %u KB",
+        (unsigned)(psram_size / 1024));
+
+    ESP_LOGI(TAG, "Total PSRAM: %u KB",
+        (unsigned)(total / 1024));
+
+    ESP_LOGI(TAG, "Free PSRAM: %u KB",
+        (unsigned)(free / 1024));
+
+    ESP_LOGI(TAG, "Largest block: %u KB",
+        (unsigned)(largest / 1024));
+}
+
 Application::Application() : notify_player_(audio_service_) {
     event_group_ = xEventGroupCreate();
+
+PrintPsramInfo();
 
 #if CONFIG_USE_DEVICE_AEC && CONFIG_USE_SERVER_AEC
 #error "CONFIG_USE_DEVICE_AEC and CONFIG_USE_SERVER_AEC cannot be enabled at the same time"
