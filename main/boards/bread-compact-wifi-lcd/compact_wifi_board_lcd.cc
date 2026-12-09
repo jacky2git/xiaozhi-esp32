@@ -11,8 +11,10 @@
 
 #include "audio/audio_codec.h"
 #include <string>
+#include <algorithm>
 
 #include <esp_log.h>
+#include <cJSON.h>
 #include <driver/i2c_master.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_lcd_panel_io.h>
@@ -134,10 +136,21 @@ private:
             "self.audio.play_url",
             "Play an audio stream from a given URL on the device's speaker.",
             PropertyList({
-                Property("url", kPropertyTypeString)
+                Property("url", kPropertyTypeString),
+                Property("title", kPropertyTypeString),
+                Property("artist", kPropertyTypeString, std::string("")),
+                // JSON array: [{"start_ms":0,"duration_ms":2000,"text":"..."}]
+                Property("subtitles", kPropertyTypeString, std::string("[]"))
             }),
            [this](const PropertyList& properties) -> ReturnValue {
                 std::string url = properties["url"].value<std::string>();
+                std::string title = properties["title"].value<std::string>();
+                std::string artist = properties["artist"].value<std::string>();
+                std::string subtitles_json = properties["subtitles"].value<std::string>();
+
+                if (title.empty()) {
+                    title = "正在播放音樂";
+                }
 
                 ESP_LOGI(TAG, "Play URL received: %s", url.c_str());
 
@@ -149,11 +162,52 @@ private:
                 auto& app = Application::GetInstance();
                 auto& audio_service = app.GetAudioService();
 
-                // 確認 URL 解碼工作確實建立成功
-                if (!audio_service.PlayUrl(url)) {
+                // Parse the optional subtitle JSON supplied by the Docker/MCP server.
+                // Invalid subtitle data is ignored; audio playback remains unaffected.
+                std::vector<UrlMusicSubtitle> subtitles;
+                cJSON* subtitle_root = cJSON_Parse(subtitles_json.c_str());
+                if (cJSON_IsArray(subtitle_root)) {
+                    cJSON* item = nullptr;
+                    cJSON_ArrayForEach(item, subtitle_root) {
+                        cJSON* start = cJSON_GetObjectItemCaseSensitive(item, "start_ms");
+                        cJSON* duration = cJSON_GetObjectItemCaseSensitive(item, "duration_ms");
+                        cJSON* text = cJSON_GetObjectItemCaseSensitive(item, "text");
+                        if (!cJSON_IsNumber(start) || !cJSON_IsString(text) || text->valuestring == nullptr) {
+                            continue;
+                        }
+                        UrlMusicSubtitle subtitle;
+                        subtitle.start_ms = static_cast<uint32_t>(std::max(0.0, start->valuedouble));
+                        subtitle.duration_ms = cJSON_IsNumber(duration)
+                            ? static_cast<uint32_t>(std::max(0.0, duration->valuedouble)) : 0;
+                        subtitle.text = text->valuestring;
+                        if (!subtitle.text.empty()) {
+                            subtitles.push_back(std::move(subtitle));
+                        }
+                    }
+                } else if (!subtitles_json.empty() && subtitles_json != "[]") {
+                    ESP_LOGW(TAG, "Invalid YouTube subtitles JSON; using title/artist fallback");
+                }
+                if (subtitle_root != nullptr) {
+                    cJSON_Delete(subtitle_root);
+                }
+                // 確認 URL 解碼工作確實建立成功；字幕與新播放世代原子性綁定。
+                if (!audio_service.PlayUrl(url, std::move(subtitles))) {
                     ESP_LOGE(TAG, "PlayUrl failed, reject MCP request");
                     return false;
                 }
+
+                // 顯示目前播放的歌曲名稱
+                auto* display = Board::GetInstance().GetDisplay();
+
+                if (display != nullptr) {
+                    std::string display_title = "♫ " + title;
+                    if (!artist.empty()) {
+                        display_title += " - " + artist;
+                    }
+                    display->SetChatMessage("system", display_title.c_str());
+                }
+
+                ESP_LOGI(TAG, "Music title: %s, artist: %s", title.c_str(), artist.c_str());
 
                 // 標記這次播放的確認語音需要結束對話
                 app.MarkYoutubePlayReplyPending();

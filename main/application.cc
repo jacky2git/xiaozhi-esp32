@@ -135,17 +135,35 @@ void Application::Initialize() {
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
     };
-    callbacks.on_url_music_spectrum = [](const std::array<uint8_t, 16>& levels) {
+    callbacks.on_url_music_spectrum = [](const std::array<uint8_t, 12>& levels) {
         auto display = Board::GetInstance().GetDisplay();
         if (display != nullptr) {
             display->SetMusicVisualizer(levels, true);
         }
     };
-    callbacks.on_url_music_state = [](bool active) {
+    callbacks.on_url_music_lyrics = [](const std::string& current, const std::string& next) {
         auto display = Board::GetInstance().GetDisplay();
         if (display != nullptr) {
-            static const std::array<uint8_t, 16> empty_levels{};
+            std::string lines = current;
+            if (!next.empty()) {
+                lines += "\n" + next;
+            }
+            display->SetChatMessage("system", lines.c_str());
+        }
+    };
+    callbacks.on_url_music_state = [](bool active) {
+        auto display = Board::GetInstance().GetDisplay();
+
+        if (display != nullptr) {
+            static const std::array<uint8_t, 12> empty_levels{};
+
+            // 控制頻譜顯示
             display->SetMusicVisualizer(empty_levels, active);
+
+            // 音樂停止時清除歌名
+            if (!active) {
+                display->SetChatMessage("system", "");
+            }
         }
     };
     audio_service_.SetCallbacks(callbacks);

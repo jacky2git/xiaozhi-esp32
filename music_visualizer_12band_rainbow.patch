@@ -1,0 +1,25 @@
+--- a/main/display/lcd_display.cc
++++ b/main/display/lcd_display.cc
+@@ -1494,6 +1494,13 @@
+ 
+         constexpr int kBarCount = 12;
+         constexpr int kGap = 3;
++        // Rainbow spectrum palette, left to right, matching the supplied reference:
++        // cyan -> blue -> violet -> magenta -> red -> orange -> yellow -> green.
++        static constexpr uint32_t kBarColors[kBarCount] = {
++            0x00E5FF, 0x00B8FF, 0x3688FF, 0x665CFF,
++            0x963CFF, 0xD52BFF, 0xFF2FAD, 0xFF3F70,
++            0xFF5A36, 0xFF8A20, 0xFFD21F, 0xA8E61D
++        };
+         const int container_width = width_ > 40 ? width_ - 40 : width_;
+         const int bar_width = std::max(3, (container_width - (kBarCount - 1) * kGap) / kBarCount);
+         for (int i = 0; i < kBarCount; ++i) {
+@@ -1502,7 +1509,7 @@
+             lv_obj_set_style_radius(music_bars_[i], LV_RADIUS_CIRCLE, 0);
+             lv_obj_set_style_border_width(music_bars_[i], 0, 0);
+             lv_obj_set_style_bg_opa(music_bars_[i], LV_OPA_COVER, 0);
+-            lv_obj_set_style_bg_color(music_bars_[i], lv_color_hex(0x35D6C8), 0);
++            lv_obj_set_style_bg_color(music_bars_[i], lv_color_hex(kBarColors[i]), 0);
+             lv_obj_set_pos(music_bars_[i], i * (bar_width + kGap), 116);
+         }
+     }

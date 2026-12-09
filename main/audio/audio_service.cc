@@ -1,4 +1,4 @@
-﻿// audio_service.cc 顶部
+// audio_service.cc 顶部
 
 #include "audio_service.h"
 #include "esp_heap_caps.h"
@@ -48,9 +48,9 @@
 // Goertzel analysis runs only in the low-priority visualizer task, never in
 // AudioOutputTask. The output task merely copies a small fixed-size sample window
 // into a one-slot overwrite queue and immediately continues feeding I2S.
-static std::array<uint8_t, 16> CalculateUrlMusicSpectrum(
+static std::array<uint8_t, 12> CalculateUrlMusicSpectrum(
     const std::array<int16_t, 256>& pcm, int sample_rate) {
-    std::array<uint8_t, 16> levels{};
+    std::array<uint8_t, 12> levels{};
     if (sample_rate <= 0) {
         return levels;
     }
@@ -58,7 +58,7 @@ static std::array<uint8_t, 16> CalculateUrlMusicSpectrum(
     constexpr size_t kWindow = 256;
     const double min_hz = 70.0;
     const double max_hz = std::min(6500.0, sample_rate * 0.42);
-    const double ratio = std::pow(max_hz / min_hz, 1.0 / 15.0);
+    const double ratio = std::pow(max_hz / min_hz, 1.0 / 11.0);
 
     for (size_t band = 0; band < levels.size(); ++band) {
         const double frequency = min_hz * std::pow(ratio, static_cast<double>(band));
@@ -284,7 +284,55 @@ AudioService::~AudioService() {
 // 方案 B：HTTP URL 流播放
 // =====================================================================
 
+void AudioService::SetUrlMusicSubtitles(std::vector<UrlMusicSubtitle> subtitles) {
+    std::sort(subtitles.begin(), subtitles.end(), [](const auto& a, const auto& b) {
+        return a.start_ms < b.start_ms;
+    });
+    std::lock_guard<std::mutex> lock(url_subtitles_mutex_);
+    url_subtitles_ = std::move(subtitles);
+    url_subtitle_index_ = static_cast<size_t>(-1);
+}
+
+void AudioService::UpdateUrlMusicLyrics(uint32_t position_ms) {
+    std::string current;
+    std::string next;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(url_subtitles_mutex_);
+        if (url_subtitles_.empty()) {
+            return;
+        }
+        const size_t kBeforeFirstSubtitle = static_cast<size_t>(-2);
+        size_t index = 0;
+        if (position_ms < url_subtitles_.front().start_ms) {
+            index = kBeforeFirstSubtitle;
+            next = url_subtitles_.front().text;
+        } else {
+            while (index + 1 < url_subtitles_.size() &&
+                   url_subtitles_[index + 1].start_ms <= position_ms) {
+                ++index;
+            }
+            current = url_subtitles_[index].text;
+            if (index + 1 < url_subtitles_.size()) {
+                next = url_subtitles_[index + 1].text;
+            }
+        }
+        if (url_subtitle_index_ == index) {
+            return;
+        }
+        url_subtitle_index_ = index;
+        changed = true;
+    }
+    if (changed && callbacks_.on_url_music_lyrics) {
+        callbacks_.on_url_music_lyrics(current, next);
+    }
+}
+
 bool AudioService::PlayUrl(const std::string& url) {
+    return PlayUrl(url, {});
+}
+
+bool AudioService::PlayUrl(const std::string& url, std::vector<UrlMusicSubtitle> subtitles) {
     ESP_LOGI(TAG, "PlayUrl requested: %s", url.c_str());
 
     std::unique_lock<std::mutex> url_lock(url_task_mutex_);
@@ -316,8 +364,10 @@ bool AudioService::PlayUrl(const std::string& url) {
         return false;
     }
 
-    // 新歌曲使用新的世代編號
+    // New URL generation invalidates queued PCM from the previous song.
     url_playback_generation_.fetch_add(1);
+    SetUrlMusicSubtitles(std::move(subtitles));
+    url_playback_position_ms_.store(0, std::memory_order_release);
 
     url_playback_abort_.store(false);
     url_playback_paused_.store(false);
@@ -1475,6 +1525,23 @@ void AudioService::AudioOutputTask() {
                 callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
             }
             codec_->OutputData(task.pcm);
+            if (task.is_url_music && !task.pcm.empty()) {
+                // Advance from PCM actually submitted to I2S, never from HTTP/decoder
+                // progress. Since this code runs only for an output frame, paused
+                // buffering does not advance the lyric clock.
+                const int sample_rate = codec_->output_sample_rate();
+                if (sample_rate > 0) {
+                    const uint32_t frame_ms = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(task.pcm.size()) * 1000ULL) /
+                        static_cast<uint32_t>(sample_rate));
+                    const uint32_t position_ms = url_playback_position_ms_.fetch_add(
+                        frame_ms, std::memory_order_acq_rel) + frame_ms;
+                    if (callbacks_.on_url_music_progress) {
+                        callbacks_.on_url_music_progress(position_ms);
+                    }
+                    UpdateUrlMusicLyrics(position_ms);
+                }
+            }
             if (task.is_url_music && url_visualizer_queue_ != nullptr && !task.pcm.empty()) {
                 UrlVisualizerFrame visual_frame;
                 visual_frame.sample_rate = codec_->output_sample_rate();

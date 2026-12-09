@@ -36,8 +36,8 @@ protected:
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
     lv_obj_t* music_visualizer_ = nullptr;
     bool music_visualizer_active_ = false;
-    std::array<lv_obj_t*, 20> music_bars_{};
-    std::array<uint8_t, 20> music_bar_levels_{};
+    std::array<lv_obj_t*, 12> music_bars_{};
+    std::array<uint8_t, 12> music_bar_levels_{};
 
     void InitializeLcdThemes();
     void ShowEmotion();
@@ -62,7 +62,7 @@ public:
 
     // Set whether to hide chat messages/subtitles
     virtual void SetHideSubtitle(bool hide) override;
-    virtual void SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) override;
+    virtual void SetMusicVisualizer(const std::array<uint8_t, 12>& levels, bool active) override;
 };
 
 // SPI LCD display

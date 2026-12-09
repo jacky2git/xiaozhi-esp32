@@ -16,34 +16,34 @@ If you still see issues or this warning persists, you can also try one of these 
 Note: "chcp 65001" must be run in each new console session unless your console/profile is configured to apply it automa
 tically.
 [0/2] Re-checking globbed directories...
-[1/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/display/display.cc.obj
-[2/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/circular_strip.cc.obj
-[3/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/audio/audio_service.cc.obj
-[4/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/notify/notify_player.cc.obj
-[5/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/gpio_led.cc.obj
+[1/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/gpio_led.cc.obj
+[2/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/single_led.cc.obj
+[3/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/display/display.cc.obj
+[4/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/circular_strip.cc.obj
+[5/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/protocols/websocket_protocol.cc.obj
 [6/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/display/lvgl_display/lvgl_display.cc.obj
-[7/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/protocols/websocket_protocol.cc.obj
+[7/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/notify/notify_player.cc.obj
 [8/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/protocols/mqtt_protocol.cc.obj
-[9/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/led/single_led.cc.obj
+[9/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/audio/audio_service.cc.obj
 [10/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/mcp_server.cc.obj
-[11/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/main.cc.obj
-[12/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/power_save_timer.cc.obj
-[13/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/audio/engines/afe_audio_engine.cc.obj
-[14/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/sleep_timer.cc.obj
-[15/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/dual_network_board.cc.obj
-[16/31] Performing build step for 'bootloader'
+[11/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/power_save_timer.cc.obj
+[12/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/main.cc.obj
+[13/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/wifi_board.cc.obj
+[14/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/nt26_board.cc.obj
+[15/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/assets.cc.obj
+[16/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/dual_network_board.cc.obj
+[17/31] Performing build step for 'bootloader'
 [1/1] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build\bootloader && C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 bootloader 0x0 C:/Users/j0981/Documents/xiaozhi-esp32/build/bootloader/bootloader.bin"
 
 Bootloader binary size 0x40a0 bytes. 0x3f60 bytes (50%) free.
 
 
-[17/31] No install step for 'bootloader'
-[18/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/wifi_board.cc.obj
+[18/31] No install step for 'bootloader'
 [19/31] Completed 'bootloader'
-[20/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/nt26_board.cc.obj
-[21/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/assets.cc.obj
-[22/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc.obj
-[23/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/application.cc.obj
+[20/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/sleep_timer.cc.obj
+[21/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/audio/engines/afe_audio_engine.cc.obj
+[22/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/application.cc.obj
+[23/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc.obj
 [24/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/audio/wake_words/custom_wake_word.cc.obj
 [25/31] Building CXX object esp-idf/main/CMakeFiles/__idf_main.dir/boards/common/rndis_board.cc.obj
 [26/31] Linking C static library esp-idf\main\libmain.a
@@ -139,7 +139,7 @@ Successfully created ESP32-S3 image.
 
 Generated C:/Users/j0981/Documents/xiaozhi-esp32/build/xiaozhi.bin
 [30/31] C:\WINDOWS\system32\cmd.exe /C "cd /D C:\Users\j0981\Documents\xiaozhi-esp32\build && C:\Espressif\tools\python\v6.1.1\venv\Scripts\python.exe C:/esp/v6.1.1/esp-idf/components/partition_table/check_sizes.py --offset 0x8000 partition --type app C:/Users/j0981/Documents/xiaozhi-esp32/build/partition_table/partition-table.bin C:/Users/j0981/Documents/xiaozhi-esp32/build/xiaozhi.bin"
-xiaozhi.bin binary size 0x2fde30 bytes. Smallest app partition is 0x3f0000 bytes. 0xf21d0 bytes (24%) free.
+xiaozhi.bin binary size 0x2fecb0 bytes. Smallest app partition is 0x3f0000 bytes. 0xf1350 bytes (24%) free.
 
 Executing action: all (aliases: build)
 Running ninja in directory C:\Users\j0981\Documents\xiaozhi-esp32\build

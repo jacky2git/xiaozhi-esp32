@@ -1,0 +1,88 @@
+--- a/main/audio/audio_service.h
++++ b/main/audio/audio_service.h
+@@ -94,6 +94,8 @@
+     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+     // Called only for URL music PCM, with 12 logarithmic frequency-band levels (0-100).
+     std::function<void(const std::array<uint8_t, 12>&)> on_url_music_spectrum;
++    // Actual URL PCM duration submitted to I2S; excludes HTTP buffering and pause time.
++    std::function<void(uint32_t)> on_url_music_progress;
+     std::function<void(bool)> on_url_music_state;
+ };
+ 
+@@ -289,6 +291,8 @@
+ 
+     // URL 音樂任務狀態管理
+     std::atomic<uint32_t> url_playback_generation_{0};
++    // Media clock advanced only after URL PCM has been output to the codec.
++    std::atomic<uint32_t> url_playback_position_ms_{0};
+     // Protected by audio_queue_mutex_; independent from MQTT audio sequences.
+     uint32_t url_next_frame_sequence_ = 0;
+     std::atomic<bool> url_task_active_{false};
+--- a/main/audio/audio_service.cc
++++ b/main/audio/audio_service.cc
+@@ -316,8 +316,9 @@
+         return false;
+     }
+ 
+-    // 新歌曲使用新的世代編號
++    // 新歌曲使用新的世代編號，並重設實際輸出媒體時鐘。
+     url_playback_generation_.fetch_add(1);
++    url_playback_position_ms_.store(0, std::memory_order_release);
+ 
+     url_playback_abort_.store(false);
+     url_playback_paused_.store(false);
+@@ -1475,6 +1476,22 @@
+                 callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
+             }
+             codec_->OutputData(task.pcm);
++            if (task.is_url_music && !task.pcm.empty()) {
++                // Advance from PCM actually submitted to I2S, never from HTTP/decoder
++                // progress. Since this code runs only for an output frame, paused
++                // buffering does not advance the lyric clock.
++                const int sample_rate = codec_->output_sample_rate();
++                if (sample_rate > 0) {
++                    const uint32_t frame_ms = static_cast<uint32_t>(
++                        (static_cast<uint64_t>(task.pcm.size()) * 1000ULL) /
++                        static_cast<uint32_t>(sample_rate));
++                    const uint32_t position_ms = url_playback_position_ms_.fetch_add(
++                        frame_ms, std::memory_order_acq_rel) + frame_ms;
++                    if (callbacks_.on_url_music_progress) {
++                        callbacks_.on_url_music_progress(position_ms);
++                    }
++                }
++            }
+             if (task.is_url_music && url_visualizer_queue_ != nullptr && !task.pcm.empty()) {
+                 UrlVisualizerFrame visual_frame;
+                 visual_frame.sample_rate = codec_->output_sample_rate();
+--- a/main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc
++++ b/main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc
+@@ -135,11 +135,13 @@
+             "Play an audio stream from a given URL on the device's speaker.",
+             PropertyList({
+                 Property("url", kPropertyTypeString),
+-                Property("title", kPropertyTypeString)
++                Property("title", kPropertyTypeString),
++                Property("artist", kPropertyTypeString, std::string(""))
+             }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                 std::string url = properties["url"].value<std::string>();
+                 std::string title = properties["title"].value<std::string>();
++                std::string artist = properties["artist"].value<std::string>();
+ 
+                 if (title.empty()) {
+                     title = "正在播放音樂";
+@@ -166,10 +168,13 @@
+ 
+                 if (display != nullptr) {
+                     std::string display_title = "♫ " + title;
++                    if (!artist.empty()) {
++                        display_title += " - " + artist;
++                    }
+                     display->SetChatMessage("system", display_title.c_str());
+                 }
+ 
+-                ESP_LOGI(TAG, "Music title: %s", title.c_str());
++                ESP_LOGI(TAG, "Music title: %s, artist: %s", title.c_str(), artist.c_str());
+ 
+                 // 標記這次播放的確認語音需要結束對話
+                 app.MarkYoutubePlayReplyPending();

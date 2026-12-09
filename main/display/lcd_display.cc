@@ -1459,7 +1459,7 @@ void LcdDisplay::SetTheme(Theme* theme) {
 }
 
 
-void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) {
+void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 12>& levels, bool active) {
     if (!setup_ui_called_) {
         return;
     }
@@ -1486,14 +1486,21 @@ void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool 
         lv_obj_t* screen = lv_screen_active();
         music_visualizer_ = lv_obj_create(screen);
         lv_obj_set_size(music_visualizer_, width_ > 40 ? width_ - 40 : width_, 120);
-        lv_obj_align(music_visualizer_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_align(music_visualizer_, LV_ALIGN_CENTER, 0, -30);
         lv_obj_set_style_bg_opa(music_visualizer_, LV_OPA_TRANSP, 0);
         lv_obj_set_style_border_width(music_visualizer_, 0, 0);
         lv_obj_set_style_pad_all(music_visualizer_, 0, 0);
         lv_obj_set_scrollbar_mode(music_visualizer_, LV_SCROLLBAR_MODE_OFF);
 
-        constexpr int kBarCount = 20;
+        constexpr int kBarCount = 12;
         constexpr int kGap = 3;
+        // Rainbow spectrum palette, left to right, matching the supplied reference:
+        // cyan -> blue -> violet -> magenta -> red -> orange -> yellow -> green.
+        static constexpr uint32_t kBarColors[kBarCount] = {
+            0x00E5FF, 0x00B8FF, 0x3688FF, 0x665CFF,
+            0x963CFF, 0xD52BFF, 0xFF2FAD, 0xFF3F70,
+            0xFF5A36, 0xFF8A20, 0xFFD21F, 0xA8E61D
+        };
         const int container_width = width_ > 40 ? width_ - 40 : width_;
         const int bar_width = std::max(3, (container_width - (kBarCount - 1) * kGap) / kBarCount);
         for (int i = 0; i < kBarCount; ++i) {
@@ -1502,7 +1509,7 @@ void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool 
             lv_obj_set_style_radius(music_bars_[i], LV_RADIUS_CIRCLE, 0);
             lv_obj_set_style_border_width(music_bars_[i], 0, 0);
             lv_obj_set_style_bg_opa(music_bars_[i], LV_OPA_COVER, 0);
-            lv_obj_set_style_bg_color(music_bars_[i], lv_color_hex(0x35D6C8), 0);
+            lv_obj_set_style_bg_color(music_bars_[i], lv_color_hex(kBarColors[i]), 0);
             lv_obj_set_pos(music_bars_[i], i * (bar_width + kGap), 116);
         }
     }
@@ -1512,7 +1519,7 @@ void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool 
         lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
     }
 
-    constexpr int kBarCount = 20;
+    constexpr int kBarCount = 12;
     constexpr int kMinHeight = 4;
     constexpr int kMaxHeight = 108;
     constexpr int kGap = 3;
@@ -1520,7 +1527,7 @@ void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool 
     const int bar_width = std::max(3, (container_width - (kBarCount - 1) * kGap) / kBarCount);
 
     for (int i = 0; i < kBarCount; ++i) {
-        const size_t band = std::min<size_t>(15, (static_cast<size_t>(i) * 16) / kBarCount);
+        const size_t band = static_cast<size_t>(i);
         const int target = kMinHeight +
             (static_cast<int>(levels[band]) * (kMaxHeight - kMinHeight)) / 100;
         const int previous = music_bar_levels_[i];

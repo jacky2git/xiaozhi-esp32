@@ -65,7 +65,7 @@ public:
     virtual bool SupportsGuiOperations() const { return false; }
     virtual void SetHideSubtitle(bool hide) { (void)hide; }
     // Real-time music spectrum; default displays ignore the visualizer.
-    virtual void SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) {
+    virtual void SetMusicVisualizer(const std::array<uint8_t, 12>& levels, bool active) {
         (void)levels;
         (void)active;
     }

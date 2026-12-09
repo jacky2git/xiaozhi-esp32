@@ -1,4 +1,4 @@
-﻿#ifndef AUDIO_SERVICE_H
+#ifndef AUDIO_SERVICE_H
 #define AUDIO_SERVICE_H
 
 #include <atomic>
@@ -81,6 +81,12 @@
         .enable_vbr = true,                                                                    \
     }
 
+struct UrlMusicSubtitle {
+    uint32_t start_ms = 0;
+    uint32_t duration_ms = 0;
+    std::string text;
+};
+
 struct AudioServiceCallbacks {
     std::function<void(void)> on_send_queue_available;
     std::function<void(const std::string&)> on_wake_word_detected;
@@ -92,8 +98,12 @@ struct AudioServiceCallbacks {
     // re-check its own idle condition (which may allow a paused URL stream).
     std::function<void(void)> on_playback_activity_changed;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
-    // Called only for URL music PCM, with 16 logarithmic frequency-band levels (0-100).
-    std::function<void(const std::array<uint8_t, 16>&)> on_url_music_spectrum;
+    // Called only for URL music PCM, with 12 logarithmic frequency-band levels (0-100).
+    std::function<void(const std::array<uint8_t, 12>&)> on_url_music_spectrum;
+    // Actual URL PCM duration submitted to I2S; excludes HTTP buffering and pause time.
+    std::function<void(uint32_t)> on_url_music_progress;
+    // Current and following YouTube subtitle lines, selected on the PCM media clock.
+    std::function<void(const std::string&, const std::string&)> on_url_music_lyrics;
     std::function<void(bool)> on_url_music_state;
 };
 
@@ -195,6 +205,7 @@ public:
 
     // 在 audio_service.h 中添加
     bool PlayUrl(const std::string& url);
+    bool PlayUrl(const std::string& url, std::vector<UrlMusicSubtitle> subtitles);
     // YouTube URL 音樂播放控制
     void PauseUrl();
     void ResumeUrl();
@@ -284,11 +295,18 @@ private:
     bool IsPlaybackIdleForListeningLocked() const;
     bool MarkPlaybackDrainedLocked();
     void UrlDecodeTask(std::string url);
+    void SetUrlMusicSubtitles(std::vector<UrlMusicSubtitle> subtitles);
+    void UpdateUrlMusicLyrics(uint32_t position_ms);
+    std::mutex url_subtitles_mutex_;
+    std::vector<UrlMusicSubtitle> url_subtitles_;
+    size_t url_subtitle_index_ = static_cast<size_t>(-1);
     bool WaitForUrlResume();
     std::atomic<bool> url_playback_abort_{false};
 
     // URL 音樂任務狀態管理
     std::atomic<uint32_t> url_playback_generation_{0};
+    // Media clock advanced only after URL PCM has been output to the codec.
+    std::atomic<uint32_t> url_playback_position_ms_{0};
     // Protected by audio_queue_mutex_; independent from MQTT audio sequences.
     uint32_t url_next_frame_sequence_ = 0;
     std::atomic<bool> url_task_active_{false};
