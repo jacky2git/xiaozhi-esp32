@@ -5,6 +5,8 @@
 #include <esp_log.h>
 #include <cstring>
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <atomic>
 
 // ★ 方案 B 新增头文件
@@ -40,7 +42,42 @@
 #include "engines/lite_audio_engine.h"
 #endif
 
+
 #define TAG "AudioService"
+
+// Goertzel analysis runs only in the low-priority visualizer task, never in
+// AudioOutputTask. The output task merely copies a small fixed-size sample window
+// into a one-slot overwrite queue and immediately continues feeding I2S.
+static std::array<uint8_t, 16> CalculateUrlMusicSpectrum(
+    const std::array<int16_t, 256>& pcm, int sample_rate) {
+    std::array<uint8_t, 16> levels{};
+    if (sample_rate <= 0) {
+        return levels;
+    }
+
+    constexpr size_t kWindow = 256;
+    const double min_hz = 70.0;
+    const double max_hz = std::min(6500.0, sample_rate * 0.42);
+    const double ratio = std::pow(max_hz / min_hz, 1.0 / 15.0);
+
+    for (size_t band = 0; band < levels.size(); ++band) {
+        const double frequency = min_hz * std::pow(ratio, static_cast<double>(band));
+        const double omega = 2.0 * 3.14159265358979323846 * frequency / sample_rate;
+        const double coefficient = 2.0 * std::cos(omega);
+        double q1 = 0.0;
+        double q2 = 0.0;
+        for (size_t i = 0; i < kWindow; ++i) {
+            const double q0 = static_cast<double>(pcm[i]) + coefficient * q1 - q2;
+            q2 = q1;
+            q1 = q0;
+        }
+        const double power = std::max(0.0, q1 * q1 + q2 * q2 - coefficient * q1 * q2);
+        const double amplitude = std::sqrt(power) / static_cast<double>(kWindow);
+        const double scaled = std::sqrt(std::min(1.0, amplitude / 9000.0)) * 100.0;
+        levels[band] = static_cast<uint8_t>(std::clamp(scaled, 0.0, 100.0));
+    }
+    return levels;
+}
 
 // ============================================================
 // MP3 Simple Decoder Parser
@@ -205,9 +242,27 @@ return ESP_ES_PARSE_ERR_OK;
     return ESP_ES_PARSE_ERR_OK;
 }
 
-AudioService::AudioService() { event_group_ = xEventGroupCreate(); }
+AudioService::AudioService() {
+    event_group_ = xEventGroupCreate();
+    // One slot only: if the display is busy, keep the newest frame and drop old ones.
+    url_visualizer_queue_ = xQueueCreate(1, sizeof(UrlVisualizerFrame));
+}
 
 AudioService::~AudioService() {
+    // Ensure the low-priority visualizer worker has stopped before its queue
+    // is destroyed. It never owns or touches the audio decoder/I2S resources.
+    service_stopped_.store(true);
+    if (url_visualizer_queue_ != nullptr) {
+        UrlVisualizerFrame wake_frame;
+        xQueueOverwrite(url_visualizer_queue_, &wake_frame);
+    }
+    for (int i = 0; i < 20 && url_visualizer_task_handle_ != nullptr; ++i) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    if (url_visualizer_queue_ != nullptr) {
+        vQueueDelete(url_visualizer_queue_);
+        url_visualizer_queue_ = nullptr;
+    }
     if (event_group_ != nullptr) {
         vEventGroupDelete(event_group_);
     }
@@ -327,11 +382,17 @@ bool AudioService::PlayUrl(const std::string& url) {
             if (notify_drained && callbacks_.on_playback_drained) {
                 callbacks_.on_playback_drained();
             }
+            if (callbacks_.on_url_music_state) {
+                callbacks_.on_url_music_state(false);
+            }
 
             return false;
         }
 
         ESP_LOGI(TAG, "URL decode task created successfully");
+        if (callbacks_.on_url_music_state) {
+            callbacks_.on_url_music_state(true);
+        }
         return true;
     }
     
@@ -446,6 +507,9 @@ void AudioService::UrlDecodeTask(std::string url) {
 
         if (notify_drained && callbacks_.on_playback_drained) {
             callbacks_.on_playback_drained();
+        }
+        if (notify_drained && callbacks_.on_url_music_state) {
+            callbacks_.on_url_music_state(false);
         }
     };
 
@@ -1082,6 +1146,32 @@ if (!default_decoders_registered) {
     esp_timer_create(&audio_power_timer_args, &audio_power_timer_);
 }
 
+void AudioService::UrlVisualizerTask() {
+    UrlVisualizerFrame frame;
+    while (!service_stopped_.load()) {
+        if (url_visualizer_queue_ == nullptr ||
+            xQueueReceive(url_visualizer_queue_, &frame, pdMS_TO_TICKS(100)) != pdTRUE) {
+            continue;
+        }
+
+        // Discard stale frames and process only the newest spectrum snapshot.
+        while (xQueueReceive(url_visualizer_queue_, &frame, 0) == pdTRUE) {
+        }
+        if (service_stopped_.load()) {
+            break;
+        }
+
+        const auto levels = CalculateUrlMusicSpectrum(frame.samples, frame.sample_rate);
+        if (callbacks_.on_url_music_spectrum) {
+            callbacks_.on_url_music_spectrum(levels);
+        }
+        // Cap LVGL updates to ~10 FPS. Audio playback has a higher task priority.
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    url_visualizer_task_handle_ = nullptr;
+    vTaskDelete(nullptr);
+}
+
 void AudioService::Start() {
     service_stopped_.store(false);
     xEventGroupClearBits(event_group_, AS_EVENT_AUDIO_TESTING_RUNNING | AS_EVENT_WAKE_WORD_RUNNING |
@@ -1089,6 +1179,14 @@ void AudioService::Start() {
                                            AS_EVENT_AUDIO_INPUT_STOP_REQUEST);
 
     esp_timer_start_periodic(audio_power_timer_, 1000000);
+
+    if (url_visualizer_queue_ != nullptr && url_visualizer_task_handle_ == nullptr) {
+        xTaskCreate(
+            [](void* arg) {
+                static_cast<AudioService*>(arg)->UrlVisualizerTask();
+            },
+            "url_visualizer", 3072, this, 1, &url_visualizer_task_handle_);
+    }
 
 #if CONFIG_USE_AUDIO_PROCESSOR
     xTaskCreatePinnedToCore(
@@ -1144,6 +1242,10 @@ void AudioService::Stop() {
 
         service_stopped_.store(true);
         url_playback_abort_.store(true);
+        if (url_visualizer_queue_ != nullptr) {
+            UrlVisualizerFrame wake_frame;
+            xQueueOverwrite(url_visualizer_queue_, &wake_frame);
+        }
 
         // 讓尚未輸出的舊 YouTube PCM 任務失效
         url_playback_generation_.fetch_add(1);
@@ -1175,6 +1277,9 @@ void AudioService::Stop() {
     // 不持有 url_task_mutex_ 或 audio_queue_mutex_ 時才呼叫 callback
     if (notify_drained && callbacks_.on_playback_drained) {
         callbacks_.on_playback_drained();
+    }
+    if (callbacks_.on_url_music_state) {
+        callbacks_.on_url_music_state(false);
     }
 }
 
@@ -1370,6 +1475,17 @@ void AudioService::AudioOutputTask() {
                 callbacks_.on_playback_progress(task.playback_id, task.media_position_ms);
             }
             codec_->OutputData(task.pcm);
+            if (task.is_url_music && url_visualizer_queue_ != nullptr && !task.pcm.empty()) {
+                UrlVisualizerFrame visual_frame;
+                visual_frame.sample_rate = codec_->output_sample_rate();
+                const size_t count = std::min(task.pcm.size(), visual_frame.samples.size());
+                const size_t source_start = task.pcm.size() - count;
+                const size_t target_start = visual_frame.samples.size() - count;
+                std::copy(task.pcm.begin() + source_start, task.pcm.end(),
+                          visual_frame.samples.begin() + target_start);
+                // Non-blocking, latest-frame-wins. Never wait for display or analysis.
+                xQueueOverwrite(url_visualizer_queue_, &visual_frame);
+            }
             last_output_time_ = std::chrono::steady_clock::now();
             debug_statistics_.playback_count++;
         } else {
@@ -1404,6 +1520,9 @@ void AudioService::AudioOutputTask() {
 
         if (notify_drained && callbacks_.on_playback_drained) {
             callbacks_.on_playback_drained();
+        }
+        if (notify_drained && callbacks_.on_url_music_state && !url_music_active_.load()) {
+            callbacks_.on_url_music_state(false);
         }
         // A paused URL stream intentionally prevents global "drained" from
         // becoming true. Still notify the main loop after each output so a

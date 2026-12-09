@@ -2,6 +2,7 @@
 #define AUDIO_SERVICE_H
 
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <memory>
@@ -11,6 +12,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <freertos/task.h>
+#include <freertos/queue.h>
 #include <model_path.h>
 #include "esp_ae_rate_cvt.h"
 #include "esp_audio_enc.h"
@@ -90,6 +92,9 @@ struct AudioServiceCallbacks {
     // re-check its own idle condition (which may allow a paused URL stream).
     std::function<void(void)> on_playback_activity_changed;
     std::function<void(uint32_t playback_id, uint32_t media_position_ms)> on_playback_progress;
+    // Called only for URL music PCM, with 16 logarithmic frequency-band levels (0-100).
+    std::function<void(const std::array<uint8_t, 16>&)> on_url_music_spectrum;
+    std::function<void(bool)> on_url_music_state;
 };
 
 enum AudioTaskType {
@@ -224,6 +229,12 @@ private:
     TaskHandle_t audio_input_task_handle_ = nullptr;
     TaskHandle_t audio_output_task_handle_ = nullptr;
     TaskHandle_t opus_codec_task_handle_ = nullptr;
+    TaskHandle_t url_visualizer_task_handle_ = nullptr;
+    struct UrlVisualizerFrame {
+        std::array<int16_t, 256> samples{};
+        int sample_rate = 0;
+    };
+    QueueHandle_t url_visualizer_queue_ = nullptr;
     std::mutex audio_queue_mutex_;
     std::condition_variable audio_queue_cv_;
     // Testing records up to AUDIO_TESTING_MAX_DURATION_MS, then swaps into the
@@ -264,6 +275,7 @@ private:
     void AudioInputTask();
     void AudioOutputTask();
     void OpusCodecTask();
+    void UrlVisualizerTask();
     void PushTaskToEncodeQueue(AudioTaskType type, std::vector<int16_t>&& pcm);
     bool InitializeAudioEngine();
     void SetDecodeSampleRate(int sample_rate, int frame_duration);

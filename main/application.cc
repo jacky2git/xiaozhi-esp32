@@ -1,3 +1,4 @@
+#include <array>
 #include "application.h"
 #include "assets.h"
 #include "assets/lang_config.h"
@@ -133,6 +134,19 @@ void Application::Initialize() {
     };
     callbacks.on_playback_progress = [this](uint32_t playback_id, uint32_t media_position_ms) {
         notify_player_.OnPlaybackProgress(playback_id, media_position_ms);
+    };
+    callbacks.on_url_music_spectrum = [](const std::array<uint8_t, 16>& levels) {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->SetMusicVisualizer(levels, true);
+        }
+    };
+    callbacks.on_url_music_state = [](bool active) {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            static const std::array<uint8_t, 16> empty_levels{};
+            display->SetMusicVisualizer(empty_levels, active);
+        }
     };
     audio_service_.SetCallbacks(callbacks);
 

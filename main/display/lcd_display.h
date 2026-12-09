@@ -7,6 +7,7 @@
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
 #include <atomic>
+#include <array>
 #include <memory>
 
 #define PREVIEW_IMAGE_DURATION_MS 5000
@@ -33,6 +34,10 @@ protected:
     esp_timer_handle_t preview_timer_ = nullptr;
     std::unique_ptr<LvglImage> preview_image_cached_ = nullptr;
     bool hide_subtitle_ = false;  // Control whether to hide chat messages/subtitles
+    lv_obj_t* music_visualizer_ = nullptr;
+    bool music_visualizer_active_ = false;
+    std::array<lv_obj_t*, 20> music_bars_{};
+    std::array<uint8_t, 20> music_bar_levels_{};
 
     void InitializeLcdThemes();
     void ShowEmotion();
@@ -57,6 +62,7 @@ public:
 
     // Set whether to hide chat messages/subtitles
     virtual void SetHideSubtitle(bool hide) override;
+    virtual void SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) override;
 };
 
 // SPI LCD display

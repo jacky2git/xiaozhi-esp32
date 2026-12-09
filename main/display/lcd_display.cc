@@ -335,6 +335,10 @@ LcdDisplay::~LcdDisplay() {
         esp_timer_delete(preview_timer_);
     }
 
+    if (music_visualizer_ != nullptr) {
+        lv_obj_del(music_visualizer_);
+        music_visualizer_ = nullptr;
+    }
     if (preview_image_ != nullptr) {
         lv_obj_del(preview_image_);
     }
@@ -385,6 +389,12 @@ bool LcdDisplay::Lock(int timeout_ms) { return lvgl_port_lock(timeout_ms); }
 void LcdDisplay::Unlock() { lvgl_port_unlock(); }
 
 void LcdDisplay::ShowEmotion() {
+    if (music_visualizer_active_) {
+        if (emoji_box_ != nullptr) {
+            lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+        }
+        return;
+    }
     // Message cleanup must restore the selected renderer, not the boot logo.
     if (emoji_label_ != nullptr) {
         if (emotion_uses_image_) {
@@ -1446,6 +1456,82 @@ void LcdDisplay::SetTheme(Theme* theme) {
 
     // No errors occurred. Save theme to settings
     Display::SetTheme(lvgl_theme);
+}
+
+
+void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) {
+    if (!setup_ui_called_) {
+        return;
+    }
+
+    // AudioOutputTask calls this after submitting a PCM frame. Never wait on
+    // the LVGL mutex here: skipping one visual update is preferable to stalling I2S.
+    if (!Lock(active ? 0 : 50)) {
+        return;
+    }
+
+    music_visualizer_active_ = active;
+
+    if (!active) {
+        if (music_visualizer_ != nullptr) {
+            lv_obj_add_flag(music_visualizer_, LV_OBJ_FLAG_HIDDEN);
+        }
+        music_bar_levels_.fill(0);
+        ShowEmotion();
+        Unlock();
+        return;
+    }
+
+    if (music_visualizer_ == nullptr) {
+        lv_obj_t* screen = lv_screen_active();
+        music_visualizer_ = lv_obj_create(screen);
+        lv_obj_set_size(music_visualizer_, width_ > 40 ? width_ - 40 : width_, 120);
+        lv_obj_align(music_visualizer_, LV_ALIGN_CENTER, 0, 0);
+        lv_obj_set_style_bg_opa(music_visualizer_, LV_OPA_TRANSP, 0);
+        lv_obj_set_style_border_width(music_visualizer_, 0, 0);
+        lv_obj_set_style_pad_all(music_visualizer_, 0, 0);
+        lv_obj_set_scrollbar_mode(music_visualizer_, LV_SCROLLBAR_MODE_OFF);
+
+        constexpr int kBarCount = 20;
+        constexpr int kGap = 3;
+        const int container_width = width_ > 40 ? width_ - 40 : width_;
+        const int bar_width = std::max(3, (container_width - (kBarCount - 1) * kGap) / kBarCount);
+        for (int i = 0; i < kBarCount; ++i) {
+            music_bars_[i] = lv_obj_create(music_visualizer_);
+            lv_obj_set_size(music_bars_[i], bar_width, 4);
+            lv_obj_set_style_radius(music_bars_[i], LV_RADIUS_CIRCLE, 0);
+            lv_obj_set_style_border_width(music_bars_[i], 0, 0);
+            lv_obj_set_style_bg_opa(music_bars_[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(music_bars_[i], lv_color_hex(0x35D6C8), 0);
+            lv_obj_set_pos(music_bars_[i], i * (bar_width + kGap), 116);
+        }
+    }
+
+    lv_obj_remove_flag(music_visualizer_, LV_OBJ_FLAG_HIDDEN);
+    if (emoji_box_ != nullptr) {
+        lv_obj_add_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+    }
+
+    constexpr int kBarCount = 20;
+    constexpr int kMinHeight = 4;
+    constexpr int kMaxHeight = 108;
+    constexpr int kGap = 3;
+    const int container_width = width_ > 40 ? width_ - 40 : width_;
+    const int bar_width = std::max(3, (container_width - (kBarCount - 1) * kGap) / kBarCount);
+
+    for (int i = 0; i < kBarCount; ++i) {
+        const size_t band = std::min<size_t>(15, (static_cast<size_t>(i) * 16) / kBarCount);
+        const int target = kMinHeight +
+            (static_cast<int>(levels[band]) * (kMaxHeight - kMinHeight)) / 100;
+        const int previous = music_bar_levels_[i];
+        // Smooth the attack/release slightly so the columns follow the melody
+        // without flickering at individual PCM block boundaries.
+        const int height = (previous * 45 + target * 55) / 100;
+        music_bar_levels_[i] = static_cast<uint8_t>(height);
+        lv_obj_set_size(music_bars_[i], bar_width, height);
+        lv_obj_set_pos(music_bars_[i], i * (bar_width + kGap), 116 - height);
+    }
+    Unlock();
 }
 
 void LcdDisplay::SetHideSubtitle(bool hide) {

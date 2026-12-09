@@ -14,6 +14,7 @@
 #include <esp_timer.h>
 
 #include <chrono>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -63,6 +64,11 @@ public:
     virtual bool IsMonochrome() const { return false; }
     virtual bool SupportsGuiOperations() const { return false; }
     virtual void SetHideSubtitle(bool hide) { (void)hide; }
+    // Real-time music spectrum; default displays ignore the visualizer.
+    virtual void SetMusicVisualizer(const std::array<uint8_t, 16>& levels, bool active) {
+        (void)levels;
+        (void)active;
+    }
     virtual bool InsertAnimDialog(const char* name, uint32_t duration_ms) {
         (void)name;
         (void)duration_ms;
