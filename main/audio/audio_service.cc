@@ -1,4 +1,4 @@
-// audio_service.cc 顶部
+﻿// audio_service.cc 顶部
 
 #include "audio_service.h"
 #include "esp_heap_caps.h"
@@ -539,7 +539,7 @@ void AudioService::UrlDecodeTask(std::string url) {
     (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) / 1024),
     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
 
-    // 統一處理 URL 任務結束
+        // 統一處理 URL 任務結束
     auto finish_stream = [this]() {
         bool notify_drained = false;
 
@@ -553,15 +553,16 @@ void AudioService::UrlDecodeTask(std::string url) {
             audio_queue_cv_.notify_all();
         }
 
-
-
-        if (notify_drained && callbacks_.on_playback_drained) {
-            callbacks_.on_playback_drained();
-        }
-        if (notify_drained && callbacks_.on_url_music_state) {
-            callbacks_.on_url_music_state(false);
+        if (notify_drained) {
+            if (callbacks_.on_playback_drained) {
+                callbacks_.on_playback_drained();
+            }
+            if (callbacks_.on_url_music_state) {
+                callbacks_.on_url_music_state(false);
+            }
         }
     };
+
 
     // ---- 1. HTTP 接收端：獨立任務寫入 PSRAM MP3 ring buffer ----
     struct UrlMp3Buffer {
@@ -1212,7 +1213,7 @@ void AudioService::UrlVisualizerTask() {
         }
 
         const auto levels = CalculateUrlMusicSpectrum(frame.samples, frame.sample_rate);
-        if (callbacks_.on_url_music_spectrum) {
+        if (url_music_active_.load() && callbacks_.on_url_music_spectrum) {
             callbacks_.on_url_music_spectrum(levels);
         }
         // Cap LVGL updates to ~10 FPS. Audio playback has a higher task priority.
@@ -1585,18 +1586,15 @@ void AudioService::AudioOutputTask() {
         audio_queue_cv_.notify_all();
         lock.unlock();
 
-        if (notify_drained && callbacks_.on_playback_drained) {
-            callbacks_.on_playback_drained();
+        if (notify_drained) {
+            if (callbacks_.on_playback_drained) {
+                callbacks_.on_playback_drained();
+            }
+            if (callbacks_.on_url_music_state) {
+                callbacks_.on_url_music_state(false);
+            }
         }
-        if (notify_drained && callbacks_.on_url_music_state && !url_music_active_.load()) {
-            callbacks_.on_url_music_state(false);
-        }
-        // A paused URL stream intentionally prevents global "drained" from
-        // becoming true. Still notify the main loop after each output so a
-        // deferred listening start can re-check IsPlaybackIdleForListening().
-        if (callbacks_.on_playback_activity_changed) {
-            callbacks_.on_playback_activity_changed();
-        }
+
     }
     ESP_LOGW(TAG, "Audio output task stopped");
 }

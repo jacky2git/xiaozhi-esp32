@@ -1,0 +1,163 @@
+diff --git a/main/application.cc b/main/application.cc
+index 13ccb72..bbb248e 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -264,6 +264,7 @@ void Application::Initialize() {
+ 
+     // Add state change listeners
+     state_machine_.AddStateChangeListener([this](DeviceState old_state, DeviceState new_state) {
++        youtube_wake_previous_state_.store(old_state);
+         xEventGroupSetBits(event_group_, MAIN_EVENT_STATE_CHANGED);
+     });
+ 
+@@ -1300,7 +1301,24 @@ void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+ 
+ void Application::HandleStateChangedEvent() {
+     DeviceState new_state = state_machine_.GetState();
++    const DeviceState previous_state = youtube_wake_previous_state_.exchange(kDeviceStateUnknown);
+     clock_ticks_ = 0;
++
++    // The guard countdown is intentionally not started on the initial
++    // connecting -> listening transition. It starts only after the assistant
++    // finishes speaking and the device returns to listening.
++    if (youtube_wake_guard_active_.load() && !youtube_wake_asr_valid_.load()) {
++        if (previous_state == kDeviceStateConnecting && new_state == kDeviceStateListening) {
++            StopYoutubeWakeCountdown();
++            ESP_LOGI(TAG, "YouTube wake guard: connecting -> listening; countdown stopped");
++        } else if (previous_state == kDeviceStateListening && new_state == kDeviceStateSpeaking) {
++            PauseYoutubeWakeCountdown();
++            ESP_LOGI(TAG, "YouTube wake guard: listening -> speaking; countdown paused");
++        } else if (previous_state == kDeviceStateSpeaking && new_state == kDeviceStateListening) {
++            ESP_LOGI(TAG, "YouTube wake guard: speaking -> listening; start fresh 6-second countdown");
++            StartYoutubeWakeCountdown();
++        }
++    }
+     // Any state change invalidates a pending deferred listening start;
+     // the Listening case below re-arms it when needed.
+     pending_listening_start_ = false;
+@@ -1468,9 +1486,57 @@ void Application::HideStartupWakeWordHint() {
+ 
+ void Application::StopYoutubeWakeGuard() {
+     youtube_wake_guard_active_.store(false);
++    StopYoutubeWakeCountdown();
++}
++
++void Application::StartYoutubeWakeCountdown() {
++    if (!youtube_wake_guard_active_.load() || youtube_wake_asr_valid_.load()) {
++        return;
++    }
++    if (youtube_wake_timeout_timer_ == nullptr) {
++        esp_timer_create_args_t timer_args = {
++            .callback = [](void* arg) {
++                auto app = static_cast<Application*>(arg);
++                xEventGroupSetBits(app->event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
++            },
++            .arg = this,
++            .dispatch_method = ESP_TIMER_TASK,
++            .name = "youtube_wake_timeout",
++            .skip_unhandled_events = true,
++        };
++        ESP_ERROR_CHECK(esp_timer_create(&timer_args, &youtube_wake_timeout_timer_));
++    }
++
++    esp_timer_stop(youtube_wake_timeout_timer_);
++    // Clear a timeout bit posted by an earlier timer before arming a new window.
++    xEventGroupClearBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
++    youtube_wake_timer_start_us_ = esp_timer_get_time();
++    youtube_wake_timer_started_.store(true);
++    ESP_ERROR_CHECK(esp_timer_start_once(youtube_wake_timeout_timer_, 6000000));
++    ESP_LOGI(TAG, "YouTube wake guard countdown started: 6000 ms");
++}
++
++void Application::PauseYoutubeWakeCountdown() {
++    if (!youtube_wake_timer_started_.exchange(false)) {
++        // Still clear a callback event that may have been posted just before
++        // this state transition, even if the timer flag was already cleared.
++        xEventGroupClearBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
++        return;
++    }
++    if (youtube_wake_timeout_timer_ != nullptr) {
++        esp_timer_stop(youtube_wake_timeout_timer_);
++    }
++    // Discard a timeout event already posted before the speaking transition.
++    xEventGroupClearBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
++    ESP_LOGI(TAG, "YouTube wake guard countdown paused");
++}
++
++void Application::StopYoutubeWakeCountdown() {
++    youtube_wake_timer_started_.store(false);
+     if (youtube_wake_timeout_timer_ != nullptr) {
+         esp_timer_stop(youtube_wake_timeout_timer_);
+     }
++    xEventGroupClearBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
+ }
+ 
+ void Application::HandleYoutubeWakeTimeoutEvent() {
+@@ -1484,11 +1550,12 @@ void Application::HandleYoutubeWakeTimeoutEvent() {
+         return;
+     }
+     const auto state = GetDeviceState();
+-    if (state == kDeviceStateSpeaking) {
+-        // The initial wake-word transcript may trigger the assistant greeting.
+-        // Keep the guard armed and let StartListeningAudio() start a fresh
+-        // 6-second window when the device returns to listening.
+-        ESP_LOGI(TAG, "YouTube wake timeout deferred while assistant is speaking");
++    // A timeout bit can have been captured by the main loop just before the
++    // speaking transition cleared the event group. Ignore it unless the
++    // currently armed timer has really completed its full six-second window.
++    if (!youtube_wake_timer_started_.load() ||
++        esp_timer_get_time() - youtube_wake_timer_start_us_ < 6000000) {
++        ESP_LOGI(TAG, "YouTube wake timeout ignored: stale event or timer not expired");
+         return;
+     }
+     if (state != kDeviceStateListening) {
+@@ -1516,25 +1583,6 @@ void Application::StartListeningAudio() {
+ 
+     ConfigureWakeWordForListening();
+ 
+-    if (youtube_wake_guard_active_.load() &&
+-        !youtube_wake_asr_valid_.load()) {
+-        if (youtube_wake_timeout_timer_ == nullptr) {
+-            esp_timer_create_args_t timer_args = {
+-                .callback = [](void* arg) {
+-                    auto app = static_cast<Application*>(arg);
+-                    xEventGroupSetBits(app->event_group_, MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT);
+-                },
+-                .arg = this,
+-                .dispatch_method = ESP_TIMER_TASK,
+-                .name = "youtube_wake_timeout",
+-                .skip_unhandled_events = true,
+-            };
+-            ESP_ERROR_CHECK(esp_timer_create(&timer_args, &youtube_wake_timeout_timer_));
+-        }
+-        esp_timer_stop(youtube_wake_timeout_timer_);
+-        ESP_ERROR_CHECK(esp_timer_start_once(youtube_wake_timeout_timer_, 6000000));
+-        ESP_LOGI(TAG, "YouTube wake guard: 6-second ASR timeout started");
+-    }
+ 
+     // Play popup sound after ResetDecoder (in EnableVoiceProcessing) has been called
+     if (play_popup_on_listening_) {
+diff --git a/main/application.h b/main/application.h
+index 22f27aa..1c977b7 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -147,6 +147,9 @@ private:
+     esp_timer_handle_t clock_timer_handle_ = nullptr;
+     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+     esp_timer_handle_t youtube_wake_timeout_timer_ = nullptr;
++    std::atomic<DeviceState> youtube_wake_previous_state_{kDeviceStateUnknown};
++    std::atomic<bool> youtube_wake_timer_started_{false};
++    int64_t youtube_wake_timer_start_us_ = 0;
+     DeviceStateMachine state_machine_;
+     ListeningMode listening_mode_ = kListeningModeAutoStop;
+     AecMode aec_mode_ = kAecOff;
+@@ -189,6 +192,9 @@ private:
+     void HandleWakeWordDetectedEvent();
+     void HandleYoutubeWakeTimeoutEvent();
+     void StopYoutubeWakeGuard();
++    void StartYoutubeWakeCountdown();
++    void PauseYoutubeWakeCountdown();
++    void StopYoutubeWakeCountdown();
+     void ContinueOpenAudioChannel(ListeningMode mode);
+     void BeginWakeWordInvoke(const std::string& wake_word);
+     void ContinueWakeWordInvoke(const std::string& wake_word);

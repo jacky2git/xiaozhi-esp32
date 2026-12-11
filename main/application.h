@@ -40,6 +40,10 @@
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
 #define MAIN_EVENT_STARTUP_HINT_TIMEOUT (1 << 14)
 #define MAIN_EVENT_PROTOCOL_PENDING (1 << 15)
+#define MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID (1 << 17)
+#define MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT (1 << 18)
+#define MAIN_EVENT_LISTENING_NO_STT_TIMEOUT (1 << 19)
+#define MAIN_EVENT_YOUTUBE_WAKE_ACK_DRAIN_CHECK (1 << 20)
 
 enum AecMode {
     kAecOff,
@@ -122,11 +126,9 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    // Called after the YouTube MCP tool successfully starts playback.
+    void MarkYoutubePlaybackReplyPending() { youtube_play_reply_pending_.store(true); }
 
-    void MarkYoutubePlayReplyPending() {
-        youtube_play_reply_pending_.store(true);
-    }
-    
     /**
      * Reset protocol resources (thread-safe)
      * Can be called from any task to release resources allocated after network connected
@@ -144,6 +146,16 @@ private:
     EventGroupHandle_t event_group_ = nullptr;
     esp_timer_handle_t clock_timer_handle_ = nullptr;
     esp_timer_handle_t startup_wake_word_hint_timer_ = nullptr;
+    // Close an idle YouTube wake conversation if no valid ASR arrives.
+    esp_timer_handle_t youtube_wake_timeout_timer_ = nullptr;
+    // Close a normal listening turn if the server returns no STT transcript.
+    esp_timer_handle_t listening_no_stt_timeout_timer_ = nullptr;
+    std::atomic<bool> listening_no_stt_asr_received_{false};
+    // Poll the server-TTS playback drain if the server omits its tts/stop event.
+    esp_timer_handle_t youtube_wake_ack_drain_timer_ = nullptr;
+    std::atomic<bool> youtube_wake_ack_audio_seen_{false};
+    std::atomic<int64_t> youtube_wake_ack_last_audio_us_{0};
+    std::atomic<DeviceState> state_changed_from_{kDeviceStateUnknown};
     DeviceStateMachine state_machine_;
     ListeningMode listening_mode_ = kListeningModeAutoStop;
     AecMode aec_mode_ = kAecOff;
@@ -165,8 +177,14 @@ private:
     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
     // MQTT 已關閉，等待 YouTube 音樂播放完成
     std::atomic<bool> youtube_waiting_for_drain_{false};
-    // YouTube 播放確認語音結束後，自動關閉 MQTT 對話
+    // End the current AI conversation after the playback acknowledgement TTS finishes.
     std::atomic<bool> youtube_play_reply_pending_{false};
+    // YouTube wake guard: ignore the initial wake-word transcript until real user speech arrives.
+    std::atomic<bool> youtube_wake_guard_active_{false};
+    std::atomic<bool> youtube_wake_asr_valid_{false};
+    // Initial server acknowledgement; this is not a user command.
+    std::atomic<bool> youtube_wake_ack_pending_{false};
+    std::string youtube_wake_word_text_;
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
 
@@ -180,6 +198,11 @@ private:
     void HandleNetworkDisconnectedEvent();
     void HandleActivationDoneEvent();
     void HandleWakeWordDetectedEvent();
+    void StopYoutubeWakeGuard();
+    void HandleYoutubeWakeTimeout();
+    bool CompleteYoutubeWakeAcknowledgement();
+    void HandleYoutubeWakeAckDrainCheck();
+    void HandleListeningNoSttTimeout();
     void ContinueOpenAudioChannel(ListeningMode mode);
     void BeginWakeWordInvoke(const std::string& wake_word);
     void ContinueWakeWordInvoke(const std::string& wake_word);

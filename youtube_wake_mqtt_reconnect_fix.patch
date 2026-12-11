@@ -1,0 +1,30 @@
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -335,6 +335,11 @@
+     auto message = GetHelloMessage();
+     if (!SendText(message)) {
+         awaiting_hello_ = false;
++        ESP_LOGW(TAG, "MQTT hello publish failed; discard client before next wake");
++        if (reconnect_timer_ != nullptr) {
++            esp_timer_stop(reconnect_timer_);
++        }
++        mqtt_.reset();
+         return false;
+     }
+ 
+@@ -345,6 +350,15 @@
+     if (!(bits & MQTT_PROTOCOL_SERVER_HELLO_EVENT)) {
+         ESP_LOGE(TAG, "Failed to receive server hello");
+         SetError(Lang::Strings::SERVER_TIMEOUT);
++
++        // A TCP/TLS socket may still report IsConnected() after its receive
++        // path has stalled. Keeping that client makes every subsequent wake
++        // publish hello on the same dead connection and wait another 10 sec.
++        // Drop it now; the next OpenAudioChannel() will create a fresh client.
++        if (reconnect_timer_ != nullptr) {
++            esp_timer_stop(reconnect_timer_);
++        }
++        mqtt_.reset();
+         return false;
+     }
+ 

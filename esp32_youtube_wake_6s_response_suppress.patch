@@ -1,0 +1,67 @@
+diff --git a/main/application.cc b/main/application.cc
+index f0a4edc..12c81dd 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -79,6 +79,17 @@ static bool IsLikelyYoutubeWakeUserUtterance(
+         return false;
+     }
+ 
++    // The configured wake phrase may be stored as a model command ID or
++    // romanized label on some boards. Always reject the visible wake phrase.
++    static const char* kWakeWordAliases[] = {
++        "小芳同學", "小芳同学"
++    };
++    for (const char* alias : kWakeWordAliases) {
++        if (normalized == alias) {
++            return false;
++        }
++    }
++
+     // Short acknowledgements and vocal fillers are common false ASR results
+     // caused by ambient sounds. They are not treated as a user command.
+     static const char* kNonCommandTranscripts[] = {
+@@ -841,6 +852,15 @@ void Application::InitializeProtocol() {
+             if (!cJSON_IsString(state)) {
+                 return;
+             }
++
++            // The server can mistake the wake phrase for a user question and
++            // start a greeting. Suppress all TTS until valid post-wake ASR.
++            if (youtube_wake_guard_active_.load() &&
++                !youtube_wake_asr_valid_.load()) {
++                ESP_LOGW(TAG,
++                    "YouTube wake guard: suppressing server TTS before valid user ASR");
++                return;
++            }
+             if (strcmp(state->valuestring, "start") == 0) {
+                 Schedule([this]() {
+                     aborted_ = false;
+@@ -913,12 +933,22 @@ void Application::InitializeProtocol() {
+             // A wake-word transcript or a short filler/noise-like result must
+             // not cancel the guard. Only a plausible user utterance from server
+             // ASR is accepted; VAD events alone never cancel the timeout.
+-            if (has_valid_asr_text && youtube_wake_guard_active_.load()) {
+-                youtube_wake_asr_valid_.store(true);
+-                xEventGroupSetBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID);
+-            } else if (youtube_wake_guard_active_.load()) {
+-                ESP_LOGI(TAG, "YouTube wake guard: ignored wake-word/noise-like ASR text");
+-            }
++            if (youtube_wake_guard_active_.load() && !has_valid_asr_text) {
++                ESP_LOGW(TAG,
++                    "YouTube wake guard: rejected wake-word/noise ASR; aborting server reply");
++                // The wake-word audio is sent to establish the session. Some
++                // servers mistake its transcript for a question and generate
++                // a greeting. Abort that generation and keep the 6s guard.
++                if (protocol_ && protocol_->IsAudioChannelOpened()) {
++                    protocol_->SendAbortSpeaking(kAbortReasonWakeWordDetected);
++                }
++                return; // Do not display or treat this transcript as user input.
++            }
++
++            if (has_valid_asr_text && youtube_wake_guard_active_.load()) {
++                youtube_wake_asr_valid_.store(true);
++                xEventGroupSetBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID);
++            }
+ 
+             {
+                 std::vector<TextGlyph> glyphs;

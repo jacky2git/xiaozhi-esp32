@@ -1,0 +1,132 @@
+--- a/main/protocols/mqtt_protocol.cc
++++ b/main/protocols/mqtt_protocol.cc
+@@ -262,7 +262,16 @@
+     }
+ 
+     // Send without holding channel_mutex_ (see above).
++    // Measure the call: a blocking UDP send on the Application main task can
++    // delay timer-driven protocol work such as UDP probe processing.
++    const int64_t send_started_us = esp_timer_get_time();
+     const int send_result = udp->Send(encrypted);
++    const int64_t send_elapsed_us = esp_timer_get_time() - send_started_us;
++    if (send_elapsed_us >= 100000) {
++        ESP_LOGW(TAG, "MQTT_AUDIO_SEND_SLOW duration=%lld ms result=%d sequence=%lu",
++                 static_cast<long long>(send_elapsed_us / 1000), send_result,
++                 (unsigned long)ntohl(sequence));
++    }
+     if (send_result <= 0) {
+         ESP_LOGW(TAG, "MQTT_AUDIO_TX_RESULT status=fail result=%d sequence=%lu bytes=%zu",
+                  send_result, (unsigned long)ntohl(sequence), encrypted.size());
+@@ -717,11 +726,20 @@
+ 
+ void MqttProtocol::ReceivePong(const std::shared_ptr<ProbeChannel>& channel,
+                                const std::string& data) {
+-    if (channel == nullptr || data.size() != 32) {
+-        return;
+-    }
+-    int64_t elapsed_us;
+-    unsigned attempts;
++    if (channel == nullptr) {
++        ESP_LOGW(TAG, "UDP_PROBE_PONG_REJECT reason=null_channel");
++        return;
++    }
++    if (data.size() != 32) {
++        ESP_LOGW(TAG, "UDP_PROBE_PONG_REJECT reason=invalid_size bytes=%u",
++                 static_cast<unsigned>(data.size()));
++        return;
++    }
++
++    int64_t elapsed_us = 0;
++    unsigned attempts = 0;
++    const char* reject_reason = nullptr;
++    psa_status_t verify_status = PSA_SUCCESS;
+     {
+         // Claim reception before taking the state lock so deadline processing cannot
+         // overtake an already arriving response while its authentication is pending.
+@@ -731,24 +749,40 @@
+             std::atomic<bool>& active;
+             ~Reception() { active = false; }
+         } reception{channel->receiving_pong};
++
+         // Authentication and timeout completion share the same short critical section.
+         std::lock_guard<std::mutex> lock(channel_mutex_);
+         if (probe_channel_ != channel ||
+             !channel->probe.Matches(reinterpret_cast<const uint8_t*>(data.data()), now)) {
+-            return;
+-        }
+-        const auto algorithm = PSA_ALG_TRUNCATED_MAC(PSA_ALG_HMAC(PSA_ALG_SHA_256), 16);
+-        if (psa_mac_verify(channel->key, algorithm, reinterpret_cast<const uint8_t*>(data.data()),
+-                           16, reinterpret_cast<const uint8_t*>(data.data() + 16),
+-                           16) != PSA_SUCCESS) {
+-            return;
+-        }
+-        elapsed_us = channel->probe.ElapsedUs(now);
+-        attempts = channel->probe.Attempts();
+-        channel->probe.Complete(now, esp_random() % (UdpProbe::kIntervalUs / 10 + 1));
+-        // Timer operations are non-blocking; the receive task never sends a PING.
+-        ArmProbeTimer(channel->probe.NextActionAt());
+-    }
++            reject_reason = "stale_or_header_mismatch";
++        } else {
++            const auto algorithm = PSA_ALG_TRUNCATED_MAC(PSA_ALG_HMAC(PSA_ALG_SHA_256), 16);
++            verify_status =
++                psa_mac_verify(channel->key, algorithm,
++                               reinterpret_cast<const uint8_t*>(data.data()), 16,
++                               reinterpret_cast<const uint8_t*>(data.data() + 16), 16);
++            if (verify_status != PSA_SUCCESS) {
++                reject_reason = "hmac";
++            } else {
++                elapsed_us = channel->probe.ElapsedUs(now);
++                attempts = channel->probe.Attempts();
++                channel->probe.Complete(now, esp_random() % (UdpProbe::kIntervalUs / 10 + 1));
++                // Timer operations are non-blocking; the receive task never sends a PING.
++                ArmProbeTimer(channel->probe.NextActionAt());
++            }
++        }
++    }
++
++    if (reject_reason != nullptr) {
++        if (verify_status != PSA_SUCCESS) {
++            ESP_LOGW(TAG, "UDP_PROBE_PONG_REJECT reason=%s status=%ld", reject_reason,
++                     static_cast<long>(verify_status));
++        } else {
++            ESP_LOGW(TAG, "UDP_PROBE_PONG_REJECT reason=%s", reject_reason);
++        }
++        return;
++    }
++
+     // Serial logging must not hold up channel state or timeout processing.
+     if (attempts == 1) {
+         ESP_LOGI(TAG, "UDP RTT: %lld.%03lld ms", static_cast<long long>(elapsed_us / 1000),
+@@ -812,11 +846,27 @@
+     }
+     if (failed) {
+         // Already on the main task; report and close directly, without another Schedule.
++        unsigned attempts = 0;
++        int64_t elapsed_us = 0;
++        {
++            std::lock_guard<std::mutex> lock(channel_mutex_);
++            if (probe_channel_ != nullptr) {
++                attempts = probe_channel_->probe.Attempts();
++                elapsed_us = probe_channel_->probe.ElapsedUs(esp_timer_get_time());
++            }
++        }
++        ESP_LOGE(TAG, "UDP_PROBE_TIMEOUT attempts=%u elapsed=%lld ms crypto_error=%d",
++                 attempts, static_cast<long long>(elapsed_us / 1000), crypto_error);
+         SetError(crypto_error ? Lang::Strings::SERVER_ERROR : Lang::Strings::SERVER_TIMEOUT,
+                  crypto_error ? "udp_probe_auth_error" : "udp_probe_timeout");
+         CloseAudioChannel();
+     } else if (udp != nullptr) {
+-        // A modem send may wait for AT, but never retain channel_mutex_ or wait for PONG.
+-        udp->Send(packet);
+-    }
+-}
++        // A UDP send may block the Application main task; record its duration.
++        const int64_t send_started_us = esp_timer_get_time();
++        const int send_result = udp->Send(packet);
++        const int64_t send_elapsed_us = esp_timer_get_time() - send_started_us;
++        ESP_LOGI(TAG, "UDP_PROBE_TX result=%d bytes=%u duration=%lld ms",
++                 send_result, static_cast<unsigned>(packet.size()),
++                 static_cast<long long>(send_elapsed_us / 1000));
++    }
++}

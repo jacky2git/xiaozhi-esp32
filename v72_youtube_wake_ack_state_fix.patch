@@ -1,0 +1,237 @@
+diff --git a/main/application.cc b/main/application.cc
+index 3c662f0..8a523f4 100644
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -192,6 +192,20 @@ PrintPsramInfo();
+         .skip_unhandled_events = true,
+     };
+     esp_timer_create(&listening_no_stt_timeout_args, &listening_no_stt_timeout_timer_);
++
++    // Some server sessions omit tts/stop. Once wake-ack audio has arrived,
++    // periodically check whether its decoded/output queues have drained.
++    esp_timer_create_args_t youtube_wake_ack_drain_args = {
++        .callback = [](void* arg) {
++            auto* app = static_cast<Application*>(arg);
++            xEventGroupSetBits(app->event_group_, MAIN_EVENT_YOUTUBE_WAKE_ACK_DRAIN_CHECK);
++        },
++        .arg = this,
++        .dispatch_method = ESP_TIMER_TASK,
++        .name = "yt_wake_ack_drain",
++        .skip_unhandled_events = true,
++    };
++    esp_timer_create(&youtube_wake_ack_drain_args, &youtube_wake_ack_drain_timer_);
+ }
+ 
+ Application::~Application() {
+@@ -212,6 +226,10 @@ Application::~Application() {
+         esp_timer_stop(listening_no_stt_timeout_timer_);
+         esp_timer_delete(listening_no_stt_timeout_timer_);
+     }
++    if (youtube_wake_ack_drain_timer_ != nullptr) {
++        esp_timer_stop(youtube_wake_ack_drain_timer_);
++        esp_timer_delete(youtube_wake_ack_drain_timer_);
++    }
+     vEventGroupDelete(event_group_);
+ }
+ 
+@@ -392,7 +410,8 @@ void Application::Run() {
+         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
+         MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_STARTUP_HINT_TIMEOUT |
+         MAIN_EVENT_PROTOCOL_PENDING | MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID |
+-        MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT | MAIN_EVENT_LISTENING_NO_STT_TIMEOUT;
++        MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT | MAIN_EVENT_LISTENING_NO_STT_TIMEOUT |
++        MAIN_EVENT_YOUTUBE_WAKE_ACK_DRAIN_CHECK;
+ 
+     while (true) {
+         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
+@@ -498,6 +517,10 @@ void Application::Run() {
+             HandleYoutubeWakeTimeout();
+         }
+ 
++        if (bits & MAIN_EVENT_YOUTUBE_WAKE_ACK_DRAIN_CHECK) {
++            HandleYoutubeWakeAckDrainCheck();
++        }
++
+         if (bits & MAIN_EVENT_LISTENING_NO_STT_TIMEOUT) {
+             HandleListeningNoSttTimeout();
+         }
+@@ -808,7 +831,25 @@ void Application::InitializeProtocol() {
+ 
+     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
+         if (GetDeviceState() == kDeviceStateSpeaking) {
+-            audio_service_.PushPacketToDecodeQueue(std::move(packet));
++            const bool is_youtube_wake_ack = youtube_wake_guard_active_.load() &&
++                                             youtube_wake_ack_pending_.load();
++            if (audio_service_.PushPacketToDecodeQueue(std::move(packet)) &&
++                is_youtube_wake_ack) {
++                youtube_wake_ack_audio_seen_.store(true);
++                youtube_wake_ack_last_audio_us_.store(esp_timer_get_time());
++                if (youtube_wake_ack_drain_timer_ != nullptr &&
++                    !esp_timer_is_active(youtube_wake_ack_drain_timer_)) {
++                    const esp_err_t timer_err = esp_timer_start_periodic(
++                        youtube_wake_ack_drain_timer_, 250 * 1000);
++                    if (timer_err != ESP_OK) {
++                        ESP_LOGE(TAG, "Failed to start YouTube wake ACK drain watcher: %s",
++                                 esp_err_to_name(timer_err));
++                    } else {
++                        ESP_LOGI(TAG,
++                            "YouTube wake ACK audio received; monitor playback drain as tts/stop fallback");
++                    }
++                }
++            }
+         }
+     });
+ 
+@@ -927,27 +968,13 @@ void Application::InitializeProtocol() {
+                             "YouTube playback reply finished but music/channel is no longer active; use normal TTS stop");
+                     }
+ 
+-                    // Start a one-shot idle timeout only after the wake acknowledgement
+-                    // has finished. A valid ASR transcript cancels it immediately.
+-                    if (youtube_wake_ack_pending_.exchange(false)) {
+-                        constexpr uint64_t kYoutubeWakeNoSpeechTimeoutUs = 15ULL * 1000 * 1000;
+-                        if (youtube_wake_timeout_timer_ != nullptr) {
+-                            esp_timer_stop(youtube_wake_timeout_timer_);
+-                            const esp_err_t timer_err = esp_timer_start_once(
+-                                youtube_wake_timeout_timer_, kYoutubeWakeNoSpeechTimeoutUs);
+-                            if (timer_err == ESP_OK) {
+-                                ESP_LOGI(TAG,
+-                                    "YouTube wake acknowledgement finished; start 15-second no-ASR timeout");
+-                            } else {
+-                                ESP_LOGE(TAG, "Failed to start YouTube wake timeout: %s",
+-                                         esp_err_to_name(timer_err));
+-                            }
+-                        }
+-                    }
+-
+-                    // 一般對話維持原本行為
+-                    if (GetDeviceState() == kDeviceStateSpeaking) {
++                    // Prefer the server's tts/stop event. If it was omitted,
++                    // HandleYoutubeWakeAckDrainCheck() completes the same transition
++                    // after the received TTS audio has actually drained.
++                    const bool completed_youtube_ack = CompleteYoutubeWakeAcknowledgement();
+ 
++                    // 一般對話維持原本行為；YouTube ACK helper 已完成時也沿用相同狀態規則。
++                    if (!completed_youtube_ack && GetDeviceState() == kDeviceStateSpeaking) {
+                         if (listening_mode_ == kListeningModeManualStop) {
+                             SetDeviceState(kDeviceStateIdle);
+                         } else {
+@@ -1016,6 +1043,10 @@ void Application::InitializeProtocol() {
+             if (has_valid_asr_text && youtube_wake_guard_active_.load()) {
+                 youtube_wake_asr_valid_.store(true);
+                 youtube_wake_ack_pending_.store(false);
++                youtube_wake_ack_audio_seen_.store(false);
++                if (youtube_wake_ack_drain_timer_ != nullptr) {
++                    esp_timer_stop(youtube_wake_ack_drain_timer_);
++                }
+                 xEventGroupSetBits(event_group_, MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID);
+             }
+ 
+@@ -1547,11 +1578,75 @@ void Application::StopYoutubeWakeGuard() {
+     youtube_wake_guard_active_.store(false);
+     youtube_wake_asr_valid_.store(false);
+     youtube_wake_ack_pending_.store(false);
++    youtube_wake_ack_audio_seen_.store(false);
++    if (youtube_wake_ack_drain_timer_ != nullptr) {
++        esp_timer_stop(youtube_wake_ack_drain_timer_);
++    }
+     if (youtube_wake_timeout_timer_ != nullptr) {
+         esp_timer_stop(youtube_wake_timeout_timer_);
+     }
+ }
+ 
++bool Application::CompleteYoutubeWakeAcknowledgement() {
++    if (!youtube_wake_guard_active_.load() ||
++        !youtube_wake_ack_pending_.exchange(false)) {
++        return false;
++    }
++
++    if (youtube_wake_ack_drain_timer_ != nullptr) {
++        esp_timer_stop(youtube_wake_ack_drain_timer_);
++    }
++    youtube_wake_ack_audio_seen_.store(false);
++
++    constexpr uint64_t kYoutubeWakeNoSpeechTimeoutUs = 15ULL * 1000 * 1000;
++    if (youtube_wake_timeout_timer_ != nullptr) {
++        esp_timer_stop(youtube_wake_timeout_timer_);
++        const esp_err_t timer_err = esp_timer_start_once(
++            youtube_wake_timeout_timer_, kYoutubeWakeNoSpeechTimeoutUs);
++        if (timer_err == ESP_OK) {
++            ESP_LOGI(TAG,
++                "YouTube wake acknowledgement completed; start 15-second no-ASR timeout");
++        } else {
++            ESP_LOGE(TAG, "Failed to start YouTube wake timeout: %s",
++                     esp_err_to_name(timer_err));
++        }
++    }
++
++    if (GetDeviceState() == kDeviceStateSpeaking) {
++        if (listening_mode_ == kListeningModeManualStop) {
++            SetDeviceState(kDeviceStateIdle);
++        } else {
++            SetDeviceState(kDeviceStateListening);
++        }
++    }
++    return true;
++}
++
++void Application::HandleYoutubeWakeAckDrainCheck() {
++    if (!youtube_wake_guard_active_.load() ||
++        !youtube_wake_ack_pending_.load() ||
++        !youtube_wake_ack_audio_seen_.load() ||
++        GetDeviceState() != kDeviceStateSpeaking) {
++        return;
++    }
++
++    // Require a quiet tail before accepting an empty queue, so a brief UDP
++    // packet gap cannot be mistaken for the end of the acknowledgement.
++    constexpr int64_t kYoutubeWakeAckQuietUs = 1500 * 1000;
++    const int64_t last_audio_us = youtube_wake_ack_last_audio_us_.load();
++    if (last_audio_us <= 0 || esp_timer_get_time() - last_audio_us < kYoutubeWakeAckQuietUs) {
++        return;
++    }
++
++    if (!audio_service_.IsPlaybackIdleForListening()) {
++        return;
++    }
++
++    ESP_LOGW(TAG,
++        "YouTube wake ACK playback drained without tts/stop; completing speaking-to-listening fallback");
++    CompleteYoutubeWakeAcknowledgement();
++}
++
+ void Application::HandleYoutubeWakeTimeout() {
+     // A valid transcript may have arrived in the same event-loop cycle as the
+     // timer event. Never close a conversation that already has user input.
+diff --git a/main/application.h b/main/application.h
+index 235513a..e456ea8 100644
+--- a/main/application.h
++++ b/main/application.h
+@@ -43,6 +43,7 @@
+ #define MAIN_EVENT_YOUTUBE_WAKE_ASR_VALID (1 << 17)
+ #define MAIN_EVENT_YOUTUBE_WAKE_TIMEOUT (1 << 18)
+ #define MAIN_EVENT_LISTENING_NO_STT_TIMEOUT (1 << 19)
++#define MAIN_EVENT_YOUTUBE_WAKE_ACK_DRAIN_CHECK (1 << 20)
+ 
+ enum AecMode {
+     kAecOff,
+@@ -150,6 +151,10 @@ private:
+     // Close a normal listening turn if the server returns no STT transcript.
+     esp_timer_handle_t listening_no_stt_timeout_timer_ = nullptr;
+     std::atomic<bool> listening_no_stt_asr_received_{false};
++    // Poll the server-TTS playback drain if the server omits its tts/stop event.
++    esp_timer_handle_t youtube_wake_ack_drain_timer_ = nullptr;
++    std::atomic<bool> youtube_wake_ack_audio_seen_{false};
++    std::atomic<int64_t> youtube_wake_ack_last_audio_us_{0};
+     std::atomic<DeviceState> state_changed_from_{kDeviceStateUnknown};
+     DeviceStateMachine state_machine_;
+     ListeningMode listening_mode_ = kListeningModeAutoStop;
+@@ -195,6 +200,8 @@ private:
+     void HandleWakeWordDetectedEvent();
+     void StopYoutubeWakeGuard();
+     void HandleYoutubeWakeTimeout();
++    bool CompleteYoutubeWakeAcknowledgement();
++    void HandleYoutubeWakeAckDrainCheck();
+     void HandleListeningNoSttTimeout();
+     void ContinueOpenAudioChannel(ListeningMode mode);
+     void BeginWakeWordInvoke(const std::string& wake_word);

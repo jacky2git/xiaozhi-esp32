@@ -395,6 +395,12 @@ void LcdDisplay::ShowEmotion() {
         }
         return;
     }
+
+    // 【新增這段】恢復父容器 emoji_box_ 的顯示
+    if (emoji_box_ != nullptr) {
+        lv_obj_remove_flag(emoji_box_, LV_OBJ_FLAG_HIDDEN);
+    }
+
     // Message cleanup must restore the selected renderer, not the boot logo.
     if (emoji_label_ != nullptr) {
         if (emotion_uses_image_) {
@@ -1466,7 +1472,7 @@ void LcdDisplay::SetMusicVisualizer(const std::array<uint8_t, 12>& levels, bool 
 
     // AudioOutputTask calls this after submitting a PCM frame. Never wait on
     // the LVGL mutex here: skipping one visual update is preferable to stalling I2S.
-    if (!Lock(active ? 0 : 50)) {
+    if (!Lock(active ? 0 : 500)) {
         return;
     }
 

@@ -1,0 +1,74 @@
+--- a/main/application.h
++++ b/main/application.h
+@@ -124,6 +124,8 @@
+     AecMode GetAecMode() const { return aec_mode_; }
+     void PlaySound(const std::string_view& sound);
+     AudioService& GetAudioService() { return audio_service_; }
++    // Called after the YouTube MCP tool successfully starts playback.
++    void MarkYoutubePlaybackReplyPending() { youtube_play_reply_pending_.store(true); }
+ 
+     /**
+      * Reset protocol resources (thread-safe)
+@@ -169,6 +171,8 @@
+     bool pending_listening_start_ = false;  // Waiting for playback to drain before starting listening (auto mode)
+     // MQTT 已關閉，等待 YouTube 音樂播放完成
+     std::atomic<bool> youtube_waiting_for_drain_{false};
++    // End the current AI conversation after the playback acknowledgement TTS finishes.
++    std::atomic<bool> youtube_play_reply_pending_{false};
+     // YouTube wake guard: close the temporary conversation if the user does not speak within 6 seconds.
+     std::atomic<bool> youtube_wake_guard_active_{false};
+     std::atomic<bool> youtube_wake_asr_valid_{false};
+--- a/main/application.cc
++++ b/main/application.cc
+@@ -787,6 +787,7 @@
+ 
+     protocol_->OnAudioChannelClosed([this, &board]() {
+ 
++        youtube_play_reply_pending_.store(false);
+         // 先設定旗標，避免歌曲剛好播完時漏掉完成事件
+         youtube_waiting_for_drain_.store(true);
+ 
+@@ -874,6 +875,21 @@
+             } else if (strcmp(state->valuestring, "stop") == 0) {
+                 Schedule([this]() {
+ 
++                    // YouTube MCP 已成功啟動歌曲；確認語音播完就結束本次 AI 對話。
++                    // CloseAudioChannel 只關閉 MQTT/UDP 對話通道，不會停止 URL 音樂解碼與播放。
++                    if (youtube_play_reply_pending_.exchange(false)) {
++                        if (audio_service_.IsUrlMusicActive() && protocol_ &&
++                            protocol_->IsAudioChannelOpened()) {
++                            ESP_LOGI(TAG,
++                                "YouTube playback acknowledgement finished; close conversation, keep music playing");
++                            StopYoutubeWakeGuard();
++                            protocol_->CloseAudioChannel(true);
++                            return;
++                        }
++                        ESP_LOGW(TAG,
++                            "YouTube playback reply finished but music/channel is no longer active; use normal TTS stop");
++                    }
++
+                     // YouTube 播放確認語音已經結束
+                     // Initial wake acknowledgement ended; speaking -> listening starts the six-second window.
+                     if (youtube_wake_ack_pending_.exchange(false)) {
+@@ -919,6 +935,9 @@
+             }
+ 
+             const std::string recognized_text(text->valuestring);
++            if (!recognized_text.empty()) {
++                youtube_play_reply_pending_.store(false);
++            }
+             const bool has_valid_asr_text = IsLikelyYoutubeWakeUserUtterance(
+                 recognized_text, youtube_wake_word_text_);
+             ESP_LOGI(TAG, "STT_RX: text_len=%u youtube_guard_candidate=%d",
+--- a/main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc
++++ b/main/boards/bread-compact-wifi-lcd/compact_wifi_board_lcd.cc
+@@ -196,6 +196,9 @@
+                     return false;
+                 }
+ 
++                // 標記本次 MCP 播放請求：AI 播放「正在播放」確認語音後立即結束對話。
++                app.MarkYoutubePlaybackReplyPending();
++
+                 // 顯示目前播放的歌曲名稱
+                 auto* display = Board::GetInstance().GetDisplay();
+ 

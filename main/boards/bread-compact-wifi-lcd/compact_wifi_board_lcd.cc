@@ -196,6 +196,9 @@ private:
                     return false;
                 }
 
+                // 標記本次 MCP 播放請求：AI 播放「正在播放」確認語音後立即結束對話。
+                app.MarkYoutubePlaybackReplyPending();
+
                 // 顯示目前播放的歌曲名稱
                 auto* display = Board::GetInstance().GetDisplay();
 
@@ -209,10 +212,6 @@ private:
 
                 ESP_LOGI(TAG, "Music title: %s, artist: %s", title.c_str(), artist.c_str());
 
-                // 標記這次播放的確認語音需要結束對話
-                app.MarkYoutubePlayReplyPending();
-
-                ESP_LOGI(TAG, "YouTube play reply pending");
                 return true;
                 }
         );
