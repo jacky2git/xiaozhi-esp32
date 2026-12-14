@@ -1,4 +1,4 @@
-#ifndef AUDIO_SERVICE_H
+﻿#ifndef AUDIO_SERVICE_H
 #define AUDIO_SERVICE_H
 
 #include <atomic>
@@ -209,6 +209,7 @@ public:
     // YouTube URL 音樂播放控制
     void PauseUrl();
     void ResumeUrl();
+    void StopUrl();
 private:
     AudioCodec* codec_ = nullptr;
     AudioServiceCallbacks callbacks_;

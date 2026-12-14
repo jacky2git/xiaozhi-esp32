@@ -55,6 +55,42 @@ static std::string NormalizeYoutubeGuardAsrText(const std::string& input) {
     return result;
 }
 
+
+static bool IsYoutubeStopCommand(const std::string& transcript) {
+    const std::string text =
+        NormalizeYoutubeGuardAsrText(transcript);
+
+    static const char* commands[] = {
+        "停止",
+        "停止音樂",
+        "音樂停止",
+        "音乐停止",
+        "音乐停止播放",
+        "音樂停止播放",
+        "停播",
+        "停止播放",
+        "停止播放音樂",
+        "停止播放音乐",
+        "不要播放",
+        "不要再播放",
+        "關掉音樂",
+        "关闭音乐",
+        "音樂停了",
+        "音乐停了",
+        "音樂停一下",
+        "音乐停一下"
+    };
+
+    for (const char* command : commands) {
+        if (text == command) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+
 static size_t CountUtf8CodePoints(const std::string& text) {
     size_t count = 0;
     for (unsigned char ch : text) {
@@ -1007,6 +1043,29 @@ void Application::InitializeProtocol() {
             }
 
             const std::string recognized_text(text->valuestring);
+
+            // =====================================================
+            // YouTube STOP 語音指令
+            // 必須在 Wake Guard 提前 return 之前執行
+            // =====================================================
+            if (audio_service_.IsUrlMusicActive() &&
+                IsYoutubeStopCommand(recognized_text)) {
+
+                ESP_LOGW(TAG, "YOUTUBE_STOP_COMMAND: %s",
+                        recognized_text.c_str());
+
+                audio_service_.StopUrl();
+
+                youtube_play_reply_pending_.store(false);
+                youtube_waiting_for_drain_.store(false);
+
+                Schedule([display, message = recognized_text]() {
+                    display->SetChatMessage("user", message.c_str());
+                });
+
+                return;
+            }
+
             if (!recognized_text.empty()) {
                 youtube_play_reply_pending_.store(false);
             }
