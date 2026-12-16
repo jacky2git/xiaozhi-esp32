@@ -228,13 +228,15 @@ NetworkResult<> Ota::CheckVersion() {
         cJSON *timezone_offset = cJSON_GetObjectItem(server_time, "timezone_offset");
         
         if (cJSON_IsNumber(timestamp)) {
-            // 设置系统时间
+            // Store true UTC epoch. Local interpretation is pinned to
+            // Asia/Taipei (TZ=CST-8, see AlarmManager), so adding
+            // timezone_offset here would make localtime() run 8 hours
+            // ahead and alarms would fire at the wrong time.
             struct timeval tv;
             double ts = timestamp->valuedouble;
-            
-            // 如果有时区偏移，计算本地时间
-            if (cJSON_IsNumber(timezone_offset)) {
-                ts += (timezone_offset->valueint * 60 * 1000); // 转换分钟为毫秒
+            if (cJSON_IsNumber(timezone_offset) && timezone_offset->valueint != 480) {
+                ESP_LOGW(TAG, "Server timezone_offset=%d min; device stays on Asia/Taipei",
+                         timezone_offset->valueint);
             }
             
             tv.tv_sec = (time_t)(ts / 1000);  // 转换毫秒为秒

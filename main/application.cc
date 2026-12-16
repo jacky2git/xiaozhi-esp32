@@ -1,5 +1,7 @@
 #include <array>
 #include "application.h"
+#include "alarm/alarm_mcp_tools.h"
+#include "alarm/alarm_schedule.h"
 #include "assets.h"
 #include "assets/lang_config.h"
 #include "audio_codec.h"
@@ -23,8 +25,43 @@
 #include <cctype>
 #include <cstring>
 #include <limits>
+#include <ctime>
 
 #define TAG "Application"
+
+// Docker alarm server base URL. Used to fetch a spoken reminder when an
+// alarm was created device-side only (no audio_url from alarm_create).
+// Change this if the Docker host LAN IP differs.
+static constexpr const char* kAlarmTtsBaseUrl = "http://192.168.8.188:8090";
+
+static std::string BuildAlarmTtsUrl(const Alarm& alarm);
+
+static std::string UrlEncode(const std::string& input) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(input.size() * 3);
+    for (unsigned char ch : input) {
+        if (std::isalnum(ch) || ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            out.push_back(static_cast<char>(ch));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[ch >> 4]);
+            out.push_back(kHex[ch & 0x0F]);
+        }
+    }
+    return out;
+}
+
+static std::string BuildAlarmTtsUrl(const Alarm& alarm) {
+    std::string spoken = !alarm.message.empty() ? alarm.message : alarm.name;
+    if (spoken.empty()) {
+        spoken = "鬧鐘時間到了";
+    }
+    return std::string(kAlarmTtsBaseUrl) + "/alarm/tts.ogg?text=" +
+           UrlEncode("鬧鐘提醒，" + spoken + "。現在時間" +
+                     std::to_string(alarm.hour) + "點" +
+                     std::to_string(alarm.minute) + "分。");
+}
 
 static std::string NormalizeYoutubeGuardAsrText(const std::string& input) {
     std::string result;
@@ -275,6 +312,21 @@ void Application::Initialize() {
     auto& board = Board::GetInstance();
     SetDeviceState(kDeviceStateStarting);
 
+    // Pins Asia/Taipei and restores persisted alarms before anything
+    // renders local time or the clock timer starts ticking.
+    alarm_manager_.Load();
+    alarm_manager_.SetCallbacks({
+        .on_start = [this](const Alarm& alarm) { return HandleAlarmStart(alarm); },
+        .on_ring_repeat =
+            [this](const Alarm& alarm, int ring_index) {
+                HandleAlarmRingRepeat(alarm, ring_index);
+            },
+        .on_finished =
+            [this](const Alarm& alarm, AlarmFinishReason reason) {
+                HandleAlarmFinished(alarm, reason);
+            },
+    });
+
     // Setup the display
     auto display = board.GetDisplay();
     display->SetupUI();
@@ -362,6 +414,7 @@ void Application::Initialize() {
     auto& mcp_server = McpServer::GetInstance();
     mcp_server.AddCommonTools();
     mcp_server.AddUserOnlyTools();
+    RegisterAlarmMcpTools(alarm_manager_);
     // Registration is complete here, so this is the only place the whole inventory exists.
     // It is logged because a server that accepts a bounded number of tools drops the rest
     // quietly: the only sign on this device was an alert at boot and a sad face, which is
@@ -436,6 +489,7 @@ void Application::Initialize() {
 }
 
 void Application::Run() {
+    main_task_handle_ = xTaskGetCurrentTaskHandle();
     // Set the priority of the main task to 10
     vTaskPrioritySet(nullptr, 10);
 
@@ -453,7 +507,7 @@ void Application::Run() {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
 
         if (bits & MAIN_EVENT_ERROR) {
-            if (GetDeviceState() == kDeviceStateNotifying) {
+            if (GetDeviceState() == kDeviceStateNotifying && !alarm_manager_.IsRinging()) {
                 StopNotification();
             }
             SetDeviceState(kDeviceStateIdle);
@@ -571,9 +625,92 @@ void Application::Run() {
         }
 
         if (bits & MAIN_EVENT_CLOCK_TICK) {
+            // Deferred listening start may miss its PLAYBACK_DRAINED
+            // event when music is paused (queue already empty, no new
+            // drain event fires), leaving the mic off for the whole
+            // wake-guard window. Re-check once a second.
+            if (pending_listening_start_ &&
+                GetDeviceState() == kDeviceStateListening &&
+                audio_service_.IsPlaybackIdleForListening()) {
+                pending_listening_start_ = false;
+                ESP_LOGI(TAG, "Deferred listening start (clock tick recheck)");
+                StartListeningAudio();
+            }
+            alarm_manager_.Tick(static_cast<int64_t>(std::time(nullptr)),
+                                esp_timer_get_time() / 1000000);
             clock_ticks_++;
             auto display = Board::GetInstance().GetDisplay();
             display->UpdateStatusBar();
+            // Pre-warm the server TTS cache ~2 minutes before an alarm
+            // is due, so the due-time fetch is instant instead of
+            // waiting seconds for edge-tts generation.
+            {
+                const int64_t now_epoch = static_cast<int64_t>(std::time(nullptr));
+                for (const auto& alarm : alarm_manager_.List()) {
+                    const int64_t trigger = alarm.snooze_until_epoch != 0
+                                                ? alarm.snooze_until_epoch
+                                                : alarm.next_trigger_epoch;
+                    if (!alarm.enabled || !alarm.audio_url.empty() || trigger == 0 ||
+                        trigger - now_epoch > 150 || trigger <= now_epoch ||
+                        alarm_warmed_[alarm.id] == trigger) {
+                        continue;
+                    }
+                    alarm_warmed_[alarm.id] = trigger;
+                    struct WarmRequest { Application* app; uint32_t id; std::string url; };
+                    auto* url = new WarmRequest{this, alarm.id, BuildAlarmTtsUrl(alarm)};
+                    ESP_LOGI(TAG, "Pre-warming TTS for alarm %lu",
+                             static_cast<unsigned long>(alarm.id));
+                    xTaskCreate(
+                        [](void* arg) {
+                            auto* req = static_cast<WarmRequest*>(arg);
+                            auto http = Board::GetInstance().GetNetwork()->CreateHttp(0);
+                            if (http) {
+                                http->SetTimeout(30000);
+                                if (http->Open("GET", req->url)) {
+                                    std::string bytes;
+                                    std::array<char, 1024> buffer;
+                                    while (bytes.size() < 256 * 1024) {
+                                        auto size = http->Read(buffer.data(), buffer.size());
+                                        if (!size || *size == 0) {
+                                            break;
+                                        }
+                                        bytes.append(buffer.data(), *size);
+                                    }
+                                    if (!bytes.empty()) {
+                                        std::lock_guard<std::mutex> lock(
+                                            req->app->alarm_tts_cache_mutex_);
+                                        req->app->alarm_tts_cache_[req->id] = std::move(bytes);
+                                        ESP_LOGI(TAG, "Cached TTS for alarm %lu (%u bytes)",
+                                                 static_cast<unsigned long>(req->id),
+                                                 static_cast<unsigned>(
+                                                     req->app->alarm_tts_cache_[req->id].size()));
+                                    }
+                                }
+                                http->Close();
+                            }
+                            delete req;
+                            vTaskDelete(nullptr);
+                        },
+                        "alarm_tts_warm", 4096, url, 1, nullptr);
+                }
+            }
+            // Watchdog: alarm TTS must never wedge the Notifying state
+            // (a stuck fetch/playback once blocked a second alarm for
+            // minutes). Force the local-ring fallback after 45 s.
+            if (alarm_notification_active_ && alarm_notification_started_ != 0 &&
+                esp_timer_get_time() / 1000000 - alarm_notification_started_ > 45) {
+                ESP_LOGW(TAG, "Alarm TTS watchdog fired; falling back to local ring");
+                alarm_notification_started_ = 0;
+                notify_player_.Stop();
+                audio_service_.ResetDecoder();
+                HandleNotificationFinished(notification_playback_id_, false);
+            }
+            if (alarm_manager_.IsActive() || alarm_notification_active_) {
+                // Alarm animation: blink the status and emotion each
+                // second so the ringing state is obvious at a glance.
+                const bool phase = (clock_ticks_ % 2) == 0;
+                display->SetStatus(phase ? "!! 鬧鐘 !!" : "鬧鐘");
+            }
 
             // Print debug info every 10 seconds
             if (clock_ticks_ % 10 == 0) {
@@ -591,6 +728,9 @@ void Application::Run() {
 
 void Application::HandleNetworkConnectedEvent() {
     ESP_LOGI(TAG, "Network connected");
+    // SNTP keeps the alarm clock correct across reboots; OTA server_time
+    // remains as a fallback if SNTP is unreachable.
+    alarm_manager_.StartTimeSync();
     auto state = GetDeviceState();
 
     if (state == kDeviceStateStarting || state == kDeviceStateWifiConfiguring) {
@@ -617,9 +757,11 @@ void Application::HandleNetworkConnectedEvent() {
 }
 
 void Application::HandleNetworkDisconnectedEvent() {
-    // Close current conversation when network disconnected
+    // Close current conversation when network disconnected. A locally
+    // ringing alarm deliberately keeps ringing: it is the offline fallback.
     auto state = GetDeviceState();
-    if (state == kDeviceStateNotifying) {
+    if (state == kDeviceStateNotifying && notify_player_.IsBusy() &&
+        !alarm_manager_.IsRinging()) {
         StopNotification();
     }
     if (state == kDeviceStateConnecting || state == kDeviceStateListening ||
@@ -963,9 +1105,29 @@ void Application::InitializeProtocol() {
                 }
             }
 
+            // Optional alarm_id links this server-pushed reminder to a
+            // device alarm so the local ring does not announce it twice.
+            uint32_t alarm_id = 0;
+            auto alarm_id_json = cJSON_GetObjectItem(root, "alarm_id");
+            if (cJSON_IsNumber(alarm_id_json) && alarm_id_json->valuedouble > 0 &&
+                alarm_id_json->valuedouble <=
+                    static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+                alarm_id = static_cast<uint32_t>(alarm_id_json->valuedouble);
+            }
+
             Schedule([this, url = std::string(audio_url->valuestring),
-                      subtitles = std::move(subtitles)]() mutable {
-                StartNotification(std::move(url), std::move(subtitles));
+                      subtitles = std::move(subtitles), alarm_id]() mutable {
+                // Server TTS takes priority over a local ring already in
+                // progress for the same alarm.
+                if (alarm_id != 0 && alarm_manager_.IsRinging() &&
+                    alarm_manager_.ActiveAlarmId() == alarm_id) {
+                    alarm_manager_.StopRinging(AlarmFinishReason::kServerAudio);
+                }
+                if (StartNotification(std::move(url), std::move(subtitles), alarm_id) &&
+                    alarm_id != 0) {
+                    alarm_manager_.MarkServerNotified(
+                        alarm_id, static_cast<int64_t>(std::time(nullptr)));
+                }
             });
         } else if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
@@ -1350,6 +1512,12 @@ void Application::HandleStopListeningEvent() {
 
 void Application::HandleWakeWordDetectedEvent() {
     if (!protocol_) {
+        // Offline: there is no conversation to start, but the wake word
+        // must still silence a ringing alarm.
+        if (GetDeviceState() == kDeviceStateNotifying && alarm_manager_.IsActive()) {
+            ESP_LOGI(TAG, "Wake word stops alarm (offline, no protocol)");
+            StopNotification();
+        }
         return;
     }
 
@@ -1547,12 +1715,26 @@ void Application::HandleStateChangedEvent() {
             audio_service_.ResetDecoder();
             break;
         }
-        case kDeviceStateNotifying:
-            display->SetStatus(Lang::Strings::SPEAKING);
+        case kDeviceStateNotifying: {
+            const bool alarm_active =
+                alarm_manager_.IsActive() || alarm_notification_active_;
+            // An alarm is not "speaking": this handler runs after
+            // HandleAlarmStart(), so it must not overwrite the alarm
+            // status with the speaking status.
+            display->SetStatus(alarm_active ? "鬧鐘" : Lang::Strings::SPEAKING);
+            if (alarm_active) {
+                display->SetEmotion("alarm");
+            }
             audio_service_.EnableVoiceProcessing(false);
-            audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord() &&
-                                                   audio_service_.HasAecReference());
+            // A ringing alarm must stay stoppable by voice. The ring tone
+            // is not speech, so self-triggering is unlikely; without this,
+            // custom (non-AFE) wake word boards cannot wake during an
+            // alarm at all. Plain notifications keep the AEC-gated rule.
+            audio_service_.EnableWakeWordDetection(
+                alarm_active || (audio_service_.IsAfeWakeWord() &&
+                                 audio_service_.HasAecReference()));
             break;
+        }
         case kDeviceStateWifiConfiguring:
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(false);
@@ -1736,7 +1918,7 @@ void Application::HandleListeningNoSttTimeout() {
     }
 
     ESP_LOGW(TAG,
-        "LISTEN_NO_STT: no STT transcript for 15 seconds; close conversation and return to idle");
+        "LISTEN_NO_STT: no STT transcript for 10 seconds; close conversation and return to idle");
     if (listening_no_stt_timeout_timer_ != nullptr) {
         esp_timer_stop(listening_no_stt_timeout_timer_);
     }
@@ -1763,12 +1945,12 @@ void Application::StartListeningAudio() {
         esp_timer_stop(listening_no_stt_timeout_timer_);
         listening_no_stt_asr_received_.store(false);
         if (!youtube_wake_guard_active_.load()) {
-            constexpr uint64_t kListeningNoSttTimeoutUs = 15ULL * 1000 * 1000;
+            constexpr uint64_t kListeningNoSttTimeoutUs = 10ULL * 1000 * 1000;
             const esp_err_t timer_err = esp_timer_start_once(
                 listening_no_stt_timeout_timer_, kListeningNoSttTimeoutUs);
             if (timer_err == ESP_OK) {
                 ESP_LOGI(TAG,
-                    "LISTEN_NO_STT: start 15-second timeout; close conversation if no STT arrives");
+                    "LISTEN_NO_STT: start 10-second timeout; close conversation if no STT arrives");
             } else {
                 ESP_LOGE(TAG, "LISTEN_NO_STT: failed to start timeout: %s",
                          esp_err_to_name(timer_err));
@@ -1798,24 +1980,44 @@ void Application::ConfigureWakeWordForListening() {
 #endif
 }
 
-void Application::StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles) {
+bool Application::StartNotification(std::string audio_url,
+                                    std::vector<NotifySubtitle> subtitles, uint32_t alarm_id) {
     if (GetDeviceState() != kDeviceStateIdle || notify_player_.IsBusy()) {
         ESP_LOGW(TAG, "Ignoring notify message while device is busy");
-        return;
+        return false;
     }
 
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
     audio_service_.EnableVoiceProcessing(false);
-    audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
-    audio_service_.ReleaseWakeWordResources();
+    if (alarm_id != 0) {
+        // Keep the wake word alive so the user can stop/snooze by voice.
+        audio_service_.EnableWakeWordDetection(true);
+    } else {
+        audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
+        audio_service_.ReleaseWakeWordResources();
+    }
     while (audio_service_.PopPacketFromSendQueue()) {
         // Discard microphone audio left over from a previous conversation.
     }
 
     if (!SetDeviceState(kDeviceStateNotifying)) {
         board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
-        return;
+        return false;
+    }
+    if (alarm_id != 0) {
+        alarm_notification_active_ = true;
+        alarm_notification_started_ = esp_timer_get_time() / 1000000;
+        audio_service_.PauseUrl();
+        BoostAlarmVolume();
+        // Remember the alarm so a failed fetch can fall back to ringing.
+        alarm_notification_alarm_.reset();
+        for (const auto& alarm : alarm_manager_.List()) {
+            if (alarm.id == alarm_id) {
+                alarm_notification_alarm_ = alarm;
+                break;
+            }
+        }
     }
 
     audio_service_.ResetDecoder();
@@ -1823,7 +2025,10 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
     if (playback_id == 0) {
         playback_id = ++notification_playback_id_;
     }
-    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);
+    // Alarm: ring immediately so the due time is audible even while the
+    // TTS is still being generated/fetched; voice follows in the queue.
+    audio_service_.PlaySound(alarm_id != 0 ? Lang::Sounds::OGG_ALARM1
+                                           : Lang::Sounds::OGG_POPUP);
 
     bool started = notify_player_.Start(
         std::move(audio_url), std::move(subtitles), playback_id,
@@ -1840,11 +2045,22 @@ void Application::StartNotification(std::string audio_url, std::vector<NotifySub
 
     if (!started) {
         ESP_LOGE(TAG, "Failed to start notification playback");
-        StopNotification();
+        StopNotification(false);
+        return false;
     }
+    return true;
 }
 
-void Application::StopNotification() {
+void Application::StopNotification(bool stop_alarm) {
+    // Wake word / button / MCP stop all funnel through here, so this is
+    // also where a locally ringing alarm is silenced.
+    if (stop_alarm) {
+        alarm_manager_.StopRinging();
+    }
+    alarm_notification_active_ = false;
+    alarm_notification_started_ = 0;
+    alarm_notification_alarm_.reset();
+    RestoreAlarmVolume();
     notify_player_.Stop();
     audio_service_.ResetDecoder();
     auto& board = Board::GetInstance();
@@ -1861,7 +2077,166 @@ void Application::HandleNotificationFinished(uint32_t playback_id, bool success)
     }
     ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
              success ? "completed" : "failed");
-    StopNotification();
+    if (alarm_notification_alarm_.has_value()) {
+        // Voice first, then ring: after the spoken reminder (or if the
+        // TTS fetch failed), keep the Notifying state and ring locally
+        // with alarm1 until stopped/snoozed or repeats run out.
+        Alarm alarm = *alarm_notification_alarm_;
+        alarm_notification_alarm_.reset();
+        alarm_notification_active_ = false;
+        notify_player_.Stop();
+        audio_service_.ResetDecoder();
+        auto display = Board::GetInstance().GetDisplay();
+        display->SetStatus("鬧鐘");
+        std::string text = alarm.name.empty() ? std::string("鬧鐘提醒") : alarm.name;
+        if (!alarm.message.empty()) {
+            text += "\n" + alarm.message;
+        }
+        display->SetChatMessage("assistant", text.c_str());
+        if (alarm_manager_.StartFallbackRing(alarm, esp_timer_get_time() / 1000000)) {
+            alarm_notification_started_ = 0;
+            return;
+        }
+        alarm_manager_.ClearServerAudio(alarm.id);
+    }
+    StopNotification(false);
+}
+
+// --- Alarm ringing (local fallback) ---
+
+void Application::BoostAlarmVolume() {
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (codec == nullptr) {
+        return;
+    }
+    if (alarm_saved_volume_ < 0) {
+        alarm_saved_volume_ = codec->output_volume();
+    }
+    if (codec->output_volume() < 60) {
+        codec->SetOutputVolume(60);
+    }
+}
+
+void Application::RestoreAlarmVolume() {
+    if (alarm_saved_volume_ < 0) {
+        return;
+    }
+    auto codec = Board::GetInstance().GetAudioCodec();
+    if (codec != nullptr && codec->output_volume() != alarm_saved_volume_) {
+        codec->SetOutputVolume(alarm_saved_volume_);
+    }
+    alarm_saved_volume_ = -1;
+}
+
+AlarmStartResult Application::HandleAlarmStart(const Alarm& alarm) {
+    if (GetDeviceState() != kDeviceStateIdle) {
+        return AlarmStartResult::kBusyRetry;
+    }
+
+    // Preferred path: dynamic server TTS through the independent notify
+    // channel. This never goes through the wake-word/ASR/LLM path.
+    // Alarms created device-side only have no audio_url; build one from
+    // the Docker TTS endpoint so they still get a spoken reminder. If
+    // the server is unreachable, HandleNotificationFinished() falls
+    // back to local ringing.
+    std::string cached_tts;
+    {
+        std::lock_guard<std::mutex> lock(alarm_tts_cache_mutex_);
+        auto it = alarm_tts_cache_.find(alarm.id);
+        if (it != alarm_tts_cache_.end()) {
+            cached_tts = it->second;
+        }
+    }
+    std::string audio_url = alarm.audio_url;
+    if (!cached_tts.empty()) {
+        ESP_LOGI(TAG, "Alarm %lu using cached TTS (%u bytes), no HTTP fetch",
+                 static_cast<unsigned long>(alarm.id),
+                 static_cast<unsigned>(cached_tts.size()));
+    } else if (audio_url.empty()) {
+        audio_url = BuildAlarmTtsUrl(alarm);
+        ESP_LOGI(TAG, "Alarm %lu has no audio_url; fetching TTS from %s",
+                 static_cast<unsigned long>(alarm.id), kAlarmTtsBaseUrl);
+    }
+    if (cached_tts.empty()) {
+        std::string text = !alarm.message.empty() ? alarm.message : alarm.name;
+        std::vector<NotifySubtitle> subtitles;
+        if (!text.empty()) {
+            subtitles.push_back({.start_ms = 0, .text = text});
+        }
+        if (StartNotification(audio_url, std::move(subtitles), alarm.id)) {
+            return AlarmStartResult::kServerAudioStarted;
+        }
+        ESP_LOGW(TAG, "Alarm %lu server audio unavailable; ringing locally",
+                 static_cast<unsigned long>(alarm.id));
+        if (GetDeviceState() != kDeviceStateIdle) {
+            return AlarmStartResult::kBusyRetry;
+        }
+    }
+
+    auto& board = Board::GetInstance();
+    board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
+    audio_service_.PauseUrl();
+    audio_service_.EnableVoiceProcessing(false);
+    if (!SetDeviceState(kDeviceStateNotifying)) {
+        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        return AlarmStartResult::kBusyRetry;
+    }
+    BoostAlarmVolume();
+    audio_service_.EnableWakeWordDetection(true);
+    auto display = board.GetDisplay();
+    display->SetStatus("鬧鐘");
+    display->SetEmotion("alarm");
+    std::string text = alarm.name.empty()
+                           ? alarm_sched::FormatTimeOfDay(alarm.hour, alarm.minute)
+                           : alarm.name;
+    text += "\n說喚醒詞可停止";
+    display->SetChatMessage("assistant", text.c_str());
+    // Embedded alarm1 ring tone (4 s mono Ogg Opus, ~18 KB), then the
+    // cached spoken reminder if we have one.
+    audio_service_.PlaySound(Lang::Sounds::OGG_ALARM1);
+    if (!cached_tts.empty()) {
+        audio_service_.PlaySound(std::string_view(cached_tts));
+    }
+    return AlarmStartResult::kLocalRinging;
+}
+
+void Application::HandleAlarmRingRepeat(const Alarm& alarm, int ring_index) {
+    (void)alarm;
+    (void)ring_index;
+    if (GetDeviceState() == kDeviceStateNotifying && !notify_player_.IsBusy()) {
+        audio_service_.PlaySound(Lang::Sounds::OGG_ALARM1);
+    }
+}
+
+void Application::HandleAlarmFinished(const Alarm& alarm, AlarmFinishReason reason) {
+    // Stop/snooze/delete can arrive from the MCP task; UI and state
+    // changes belong in the main task.
+    if (main_task_handle_ != nullptr &&
+        xTaskGetCurrentTaskHandle() != main_task_handle_) {
+        Schedule([this, alarm, reason]() { HandleAlarmFinished(alarm, reason); });
+        return;
+    }
+    ESP_LOGI(TAG, "Alarm %lu finished (reason=%d)", static_cast<unsigned long>(alarm.id),
+             static_cast<int>(reason));
+    if (reason == AlarmFinishReason::kServerAudio && notify_player_.IsBusy()) {
+        return;  // Notify playback owns the UI and volume now.
+    }
+    if (reason == AlarmFinishReason::kMissed) {
+        std::string text = "錯過鬧鐘";
+        if (!alarm.name.empty()) {
+            text += "：" + alarm.name;
+        }
+        Board::GetInstance().GetDisplay()->ShowNotification(text, 10000);
+    }
+    alarm_notification_active_ = false;
+    alarm_notification_started_ = 0;
+    alarm_notification_alarm_.reset();
+    RestoreAlarmVolume();
+    Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+    if (GetDeviceState() == kDeviceStateNotifying && !notify_player_.IsBusy()) {
+        // Idle handler restores standby UI, wake word and paused music.
+        SetDeviceState(kDeviceStateIdle);
+    }
 }
 
 void Application::Schedule(std::function<void()>&& callback) {
@@ -1966,6 +2341,9 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
     if (!protocol_) {
+        if (GetDeviceState() == kDeviceStateNotifying && alarm_manager_.IsActive()) {
+            Schedule([this]() { StopNotification(); });
+        }
         return;
     }
 
@@ -1998,6 +2376,9 @@ void Application::WakeWordInvoke(const std::string& wake_word) {
 }
 
 bool Application::CanEnterSleepMode() {
+    if (alarm_manager_.IsActive()) {
+        return false;
+    }
     if (GetDeviceState() != kDeviceStateIdle) {
         return false;
     }

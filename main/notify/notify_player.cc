@@ -12,7 +12,9 @@
 #include "ogg_demuxer.h"
 
 namespace {
-constexpr int kHttpTimeoutMs = 5000;
+// On-demand TTS generation (edge-tts + ffmpeg) can take several
+// seconds before the first byte; 5 s timed out mid-stream.
+constexpr int kHttpTimeoutMs = 20000;
 constexpr size_t kHttpReadBufferSize = 1024;
 constexpr uint32_t kNotifyTaskStackSize = 6144;
 constexpr UBaseType_t kNotifyTaskPriority = 2;

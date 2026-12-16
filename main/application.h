@@ -15,6 +15,7 @@
 #include <cstdint>
 
 #include <vector>
+#include <map>
 
 #include "protocol.h"
 #include "ota.h"
@@ -22,6 +23,7 @@
 #include "device_state.h"
 #include "device_state_machine.h"
 #include "notify/notify_player.h"
+#include "alarm/alarm_manager.h"
 
 // Main event bits
 #define MAIN_EVENT_SCHEDULE             (1 << 0)
@@ -126,6 +128,7 @@ public:
     AecMode GetAecMode() const { return aec_mode_; }
     void PlaySound(const std::string_view& sound);
     AudioService& GetAudioService() { return audio_service_; }
+    AlarmManager& GetAlarmManager() { return alarm_manager_; }
     // Called after the YouTube MCP tool successfully starts playback.
     void MarkYoutubePlaybackReplyPending() { youtube_play_reply_pending_.store(true); }
 
@@ -163,7 +166,22 @@ private:
     std::string startup_wake_word_hint_message_;
     AudioService audio_service_;
     NotifyPlayer notify_player_;
+    AlarmManager alarm_manager_;
     uint32_t notification_playback_id_ = 0;
+    // Volume saved while an alarm rings/plays, restored afterwards.
+    int alarm_saved_volume_ = -1;
+    bool alarm_notification_active_ = false;
+    std::optional<Alarm> alarm_notification_alarm_;
+    // Alarm occurrences whose TTS was pre-warmed on the server,
+    // keyed by alarm id -> trigger epoch.
+    std::map<uint32_t, int64_t> alarm_warmed_;
+    // Pre-downloaded alarm TTS (Ogg Opus bytes) keyed by alarm id, so
+    // the due-time reminder needs no HTTP fetch while music is playing
+    // from the same server.
+    std::map<uint32_t, std::string> alarm_tts_cache_;
+    std::mutex alarm_tts_cache_mutex_;
+    // Monotonic start of the current alarm TTS playback (watchdog).
+    int64_t alarm_notification_started_ = 0;
     std::unique_ptr<Ota> ota_;
 
     std::function<void(const std::string&)> mcp_broadcast_callback_;
@@ -187,6 +205,7 @@ private:
     std::string youtube_wake_word_text_;
     int clock_ticks_ = 0;
     TaskHandle_t activation_task_handle_ = nullptr;
+    TaskHandle_t main_task_handle_ = nullptr;
 
 
     // Event handlers
@@ -210,8 +229,17 @@ private:
     void ConfigureWakeWordForListening();
     void ShowStartupWakeWordHint();
     void HideStartupWakeWordHint();
-    void StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles);
-    void StopNotification();
+    // Returns false when the device is busy and the notification was dropped.
+    bool StartNotification(std::string audio_url, std::vector<NotifySubtitle> subtitles,
+                           uint32_t alarm_id = 0);
+    // stop_alarm=false for internal cleanup after a failed server-audio
+    // attempt, where the alarm must stay pending so it can ring locally.
+    void StopNotification(bool stop_alarm = true);
+    AlarmStartResult HandleAlarmStart(const Alarm& alarm);
+    void HandleAlarmRingRepeat(const Alarm& alarm, int ring_index);
+    void HandleAlarmFinished(const Alarm& alarm, AlarmFinishReason reason);
+    void BoostAlarmVolume();
+    void RestoreAlarmVolume();
     void HandleNotificationFinished(uint32_t playback_id, bool success);
 
     // Activation task (runs in background)

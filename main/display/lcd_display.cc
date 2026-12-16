@@ -20,6 +20,9 @@
 
 #define TAG "LcdDisplay"
 
+extern const char alarm_gif_start[] asm("_binary_alarm_gif_start");
+extern const char alarm_gif_end[] asm("_binary_alarm_gif_end");
+
 LV_FONT_DECLARE(BUILTIN_TEXT_FONT);
 LV_FONT_DECLARE(BUILTIN_ICON_FONT);
 LV_FONT_DECLARE(font_material_symbols_30_4);
@@ -1225,8 +1228,26 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
         return false;
     }
 
-    auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
-    auto image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(emotion) : nullptr;
+    // Built-in alarm clock animation, embedded in firmware so it works
+    // without a custom emoji assets package.
+    static LvglRawImage alarm_image(
+        const_cast<char*>(alarm_gif_start),
+        static_cast<size_t>(alarm_gif_end - alarm_gif_start));
+    const bool is_alarm = std::strcmp(emotion, "alarm") == 0;
+    const LvglImage* image = nullptr;
+    if (is_alarm) {
+        image = &alarm_image;
+        // The alarm animation outranks the music spectrum, which stays
+        // "active" while music is merely paused for the alarm.
+        DisplayLockGuard lock(this);
+        music_visualizer_active_ = false;
+        if (music_visualizer_ != nullptr) {
+            lv_obj_add_flag(music_visualizer_, LV_OBJ_FLAG_HIDDEN);
+        }
+    } else {
+        auto emoji_collection = static_cast<LvglTheme*>(current_theme_)->emoji_collection();
+        image = emoji_collection != nullptr ? emoji_collection->GetEmojiImage(emotion) : nullptr;
+    }
     if (image == nullptr) {
         auto lvgl_theme = static_cast<LvglTheme*>(current_theme_);
         const char* utf8 = noto_emoji_get_utf8(emotion);
@@ -1277,8 +1298,9 @@ bool LcdDisplay::SetEmotion(const char* emotion) {
 			// Set initial frame and scale Otto GIF to fit the LCD
 			lv_image_set_src(emoji_image_, gif_controller_->image_dsc());
 
-			// Scale GIF to 50% (256 = 100%, 128 = 50%)
-			lv_image_set_scale(emoji_image_, 120);
+			// Scale GIF to 50% (256 = 100%, 128 = 50%); the alarm
+			// GIF is pre-sized for the LCD, so show it at 100%.
+			lv_image_set_scale(emoji_image_, is_alarm ? 256 : 120);
 
 			// Center the GIF
 			lv_obj_center(emoji_image_);
