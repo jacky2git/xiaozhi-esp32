@@ -297,6 +297,7 @@ private:
     bool MarkPlaybackDrainedLocked();
     void UrlDecodeTask(std::string url);
     void SetUrlMusicSubtitles(std::vector<UrlMusicSubtitle> subtitles);
+    void FetchUrlMusicSubtitles(const std::string& audio_url, uint32_t generation);
     void UpdateUrlMusicLyrics(uint32_t position_ms);
     std::mutex url_subtitles_mutex_;
     std::vector<UrlMusicSubtitle> url_subtitles_;

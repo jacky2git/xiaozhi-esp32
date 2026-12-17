@@ -8,9 +8,12 @@
 #include <array>
 #include <cmath>
 #include <atomic>
+#include <tuple>
+#include <memory>
 
 // ★ 方案 B 新增头文件
 #include "esp_http_client.h"
+#include "cJSON.h"
 #include "esp_audio_simple_dec.h"   // Simple Decoder 的统一接口
 #include "esp_audio_simple_dec_reg.h"
 #include "esp_mp3_dec.h"
@@ -328,6 +331,68 @@ void AudioService::UpdateUrlMusicLyrics(uint32_t position_ms) {
     }
 }
 
+
+// Fetch timed lyrics from the Docker server in the background. The LLM
+// cannot be relied on to copy the subtitle JSON into play_url, so the
+// device derives the video id from the audio URL and fetches cues
+// itself; playback is unaffected if this fails or no track exists.
+void AudioService::FetchUrlMusicSubtitles(const std::string& audio_url,
+                                          uint32_t generation) {
+    const std::string marker = "/youtube/audio/";
+    auto pos = audio_url.find(marker);
+    if (pos == std::string::npos) return;
+    std::string video_id = audio_url.substr(pos + marker.size());
+    auto q = video_id.find_first_of("?/");
+    if (q != std::string::npos) video_id = video_id.substr(0, q);
+    if (video_id.empty()) return;
+    std::string url = audio_url.substr(0, pos) + "/youtube/subtitles/" + video_id;
+
+    esp_http_client_config_t config = {};
+    config.url = url.c_str();
+    config.timeout_ms = 60000;
+    esp_http_client_handle_t client = esp_http_client_init(&config);
+    if (!client) return;
+    std::string body;
+    if (esp_http_client_open(client, 0) == ESP_OK) {
+        esp_http_client_fetch_headers(client);
+        auto buf = std::make_unique<char[]>(2048);
+        int n;
+        while ((n = esp_http_client_read(client, buf.get(), 2048)) > 0) {
+            body.append(buf.get(), n);
+            if (body.size() > 512 * 1024) break;
+        }
+    }
+    esp_http_client_close(client);
+    esp_http_client_cleanup(client);
+    if (body.empty() || generation != url_playback_generation_.load()) return;
+
+    cJSON* root = cJSON_Parse(body.c_str());
+    if (!root) return;
+    std::vector<UrlMusicSubtitle> subtitles;
+    cJSON* cues = cJSON_GetObjectItemCaseSensitive(root, "subtitles");
+    if (cJSON_IsArray(cues)) {
+        cJSON* item = nullptr;
+        cJSON_ArrayForEach(item, cues) {
+            cJSON* start = cJSON_GetObjectItemCaseSensitive(item, "start_ms");
+            cJSON* duration = cJSON_GetObjectItemCaseSensitive(item, "duration_ms");
+            cJSON* text = cJSON_GetObjectItemCaseSensitive(item, "text");
+            if (!cJSON_IsNumber(start) || !cJSON_IsString(text) || !text->valuestring) continue;
+            UrlMusicSubtitle sub;
+            sub.start_ms = static_cast<uint32_t>(std::max(0.0, start->valuedouble));
+            sub.duration_ms = cJSON_IsNumber(duration)
+                ? static_cast<uint32_t>(std::max(0.0, duration->valuedouble)) : 0;
+            sub.text = text->valuestring;
+            if (!sub.text.empty()) subtitles.push_back(std::move(sub));
+        }
+    }
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "Fetched %u lyric cues for %s",
+             static_cast<unsigned>(subtitles.size()), video_id.c_str());
+    if (!subtitles.empty() && generation == url_playback_generation_.load()) {
+        SetUrlMusicSubtitles(std::move(subtitles));
+    }
+}
+
 bool AudioService::PlayUrl(const std::string& url) {
     return PlayUrl(url, {});
 }
@@ -365,8 +430,18 @@ bool AudioService::PlayUrl(const std::string& url, std::vector<UrlMusicSubtitle>
     }
 
     // New URL generation invalidates queued PCM from the previous song.
-    url_playback_generation_.fetch_add(1);
+    const uint32_t generation = url_playback_generation_.fetch_add(1) + 1;
+    const bool need_lyrics = subtitles.empty();
     SetUrlMusicSubtitles(std::move(subtitles));
+    if (need_lyrics) {
+        auto* ctx = new std::tuple<AudioService*, std::string, uint32_t>(this, url, generation);
+        xTaskCreate([](void* p) {
+            auto* c = static_cast<std::tuple<AudioService*, std::string, uint32_t>*>(p);
+            std::get<0>(*c)->FetchUrlMusicSubtitles(std::get<1>(*c), std::get<2>(*c));
+            delete c;
+            vTaskDelete(nullptr);
+        }, "lyrics_fetch", 8192, ctx, 3, nullptr);
+    }
     url_playback_position_ms_.store(0, std::memory_order_release);
 
     url_playback_abort_.store(false);
