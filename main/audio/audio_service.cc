@@ -1,4 +1,4 @@
-﻿// audio_service.cc 顶部
+// audio_service.cc 顶部
 
 #include "audio_service.h"
 #include "esp_heap_caps.h"

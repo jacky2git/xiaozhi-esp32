@@ -1,4 +1,4 @@
-﻿#ifndef AUDIO_SERVICE_H
+#ifndef AUDIO_SERVICE_H
 #define AUDIO_SERVICE_H
 
 #include <atomic>

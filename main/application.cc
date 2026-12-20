@@ -368,11 +368,13 @@ void Application::Initialize() {
     callbacks.on_url_music_lyrics = [](const std::string& current, const std::string& next) {
         auto display = Board::GetInstance().GetDisplay();
         if (display != nullptr) {
-            std::string lines = current;
-            if (!next.empty()) {
-                lines += "\n" + next;
-            }
-            display->SetChatMessage("system", lines.c_str());
+            // This board's chat label is single-line scrolling
+            // (CONFIG_USE_MULTILINE_CHAT_MESSAGE off, fixed-height
+            // bottom bar), so a "current\nnext" string would clip
+            // the second line. Show the current cue; before the
+            // first cue, preview the upcoming line instead.
+            const std::string& line = current.empty() ? next : current;
+            display->SetChatMessage("system", line.c_str());
         }
     };
     callbacks.on_url_music_state = [](bool active) {
